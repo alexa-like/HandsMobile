@@ -179,17 +179,17 @@ public final class BootstrapInstaller {
             ctx,
             "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
                 + "-o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" "
-                + "git nodejs-lts python curl ripgrep openssh",
+                + "git nodejs-lts npm python curl ripgrep openssh",
             homeDir,
             line -> emit(listener, "packages", 92, "Installing toolchain...", line)
         );
         if (installCode != 0) {
-            emit(listener, "packages", 86, "Retrying Node.js installation with standard nodejs package...", null);
+            emit(listener, "packages", 86, "Retrying toolchain installation with standard nodejs package...", null);
             runShellChecked(
                 ctx,
                 "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
                     + "-o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" "
-                    + "git nodejs python curl ripgrep openssh",
+                    + "git nodejs npm python curl ripgrep openssh",
                 homeDir,
                 line -> emit(listener, "packages", 93, "Installing toolchain...", line)
             );
