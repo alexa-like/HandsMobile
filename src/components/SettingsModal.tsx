@@ -31,10 +31,17 @@ import {
   validateProotBridgeUrl,
   type GithubReleaseRecord,
 } from '../lib/appConfig';
+import {
+  getLocalShellStatus,
+  setupLocalShellEnvironment,
+  subscribeLocalShellSetupProgress,
+  type LocalShellSetupEvent,
+  type LocalShellStatus,
+} from '../lib/localShellClient';
 import { buildSingleFileProotInstaller } from '../lib/prootBridgeKit';
 import { ProotConnection, probeProotBridge } from '../lib/prootClient';
 
-export type SettingsTab = 'updates' | 'proot' | 'apk';
+export type SettingsTab = 'updates' | 'linux' | 'apk';
 
 interface SettingsModalProps {
   open: boolean;
@@ -42,6 +49,10 @@ interface SettingsModalProps {
   onClose: () => void;
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => void;
+  localShellStatus: LocalShellStatus | null;
+  localShellActive: boolean;
+  onLocalShellStatusChange: (status: LocalShellStatus) => void;
+  onToggleLocalShellActive: (active: boolean) => void;
   prootConnection: ProotConnection | null;
   onConnectProot: (conn: ProotConnection) => void;
   onDisconnectProot: () => void;
@@ -57,6 +68,10 @@ export function SettingsModal({
   onClose,
   settings,
   onSaveSettings,
+  localShellStatus,
+  localShellActive,
+  onLocalShellStatusChange,
+  onToggleLocalShellActive,
   prootConnection,
   onConnectProot,
   onDisconnectProot,
@@ -85,6 +100,12 @@ export function SettingsModal({
   const [installingApk, setInstallingApk] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
 
+  const [linuxInstalling, setLinuxInstalling] = useState(false);
+  const [linuxRefreshBusy, setLinuxRefreshBusy] = useState(false);
+  const [linuxSetupEvent, setLinuxSetupEvent] = useState<LocalShellSetupEvent | null>(null);
+  const [linuxLogs, setLinuxLogs] = useState<string[]>([]);
+  const [linuxError, setLinuxError] = useState<string | null>(null);
+
   const [prootUrlInput, setProotUrlInput] = useState(
     prootConnection?.baseUrl ?? settings.prootBridgeUrl
   );
@@ -110,7 +131,27 @@ export function SettingsModal({
     setBackendUrlInput(settings.backendUrl);
     setAutoCheck(settings.autoCheckUpdates);
     void getInstalledAppIdentity().then(setIdentity);
-  }, [open, initialTab, settings.backendUrl, settings.autoCheckUpdates]);
+    void getLocalShellStatus().then(onLocalShellStatusChange);
+  }, [open, initialTab, settings.backendUrl, settings.autoCheckUpdates, onLocalShellStatusChange]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cleanup: (() => Promise<void> | void) | undefined;
+    void subscribeLocalShellSetupProgress((evt) => {
+      setLinuxSetupEvent(evt);
+      if (evt.logLine) {
+        const line = evt.logLine;
+        setLinuxLogs((prev) => [...prev.slice(-120), line]);
+      } else if (evt.message) {
+        setLinuxLogs((prev) => [...prev.slice(-120), `[${evt.progress}%] ${evt.message}`]);
+      }
+    }).then((unsub) => {
+      cleanup = unsub;
+    });
+    return () => {
+      if (cleanup) void cleanup();
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -459,6 +500,39 @@ export function SettingsModal({
     }
   }
 
+  async function handleSetupLocalLinux(force = false) {
+    setLinuxError(null);
+    setLinuxLogs([]);
+    setLinuxSetupEvent({
+      stage: 'resolve',
+      progress: 2,
+      message: force ? 'Reinstalling built-in Phone Linux environment...' : 'Starting Phone Linux setup...',
+    });
+    setLinuxInstalling(true);
+    try {
+      const nextStatus = await setupLocalShellEnvironment(force);
+      onLocalShellStatusChange(nextStatus);
+      onToggleLocalShellActive(true);
+      onToast('Built-in Phone Linux ready!');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Built-in Phone Linux installation failed.';
+      setLinuxError(msg);
+      setLinuxSetupEvent({ stage: 'error', progress: 0, message: msg });
+    } finally {
+      setLinuxInstalling(false);
+    }
+  }
+
+  async function handleRefreshLocalLinuxStatus() {
+    setLinuxRefreshBusy(true);
+    try {
+      const status = await getLocalShellStatus();
+      onLocalShellStatusChange(status);
+    } finally {
+      setLinuxRefreshBusy(false);
+    }
+  }
+
   return (
     <div
       role="dialog"
@@ -487,7 +561,7 @@ export function SettingsModal({
         <div className="px-4 pt-3 border-b border-[#E2E6EC] grid grid-cols-3 gap-1 shrink-0">
           {[
             { id: 'updates' as const, label: 'Updates & AI', icon: RefreshCw },
-            { id: 'proot' as const, label: 'PRoot', icon: Terminal },
+            { id: 'linux' as const, label: 'Phone Linux', icon: Terminal },
             { id: 'apk' as const, label: 'APK Build', icon: Smartphone },
           ].map((item) => {
             const Icon = item.icon;
@@ -745,256 +819,403 @@ export function SettingsModal({
             </>
           )}
 
-          {tab === 'proot' && (
+          {tab === 'linux' && (
             <>
-              {prootConnection && (
-                <div className="p-3.5 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex items-start gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-[#15803D] mt-0.5 shrink-0" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-[#166534]">
-                        Connected ({prootConnection.engine})
-                      </p>
-                      <p className="text-[11px] font-mono text-[#15803D] truncate">
-                        {prootConnection.baseUrl}
-                      </p>
-                      {prootConnection.info && (
-                        <p className="text-[10px] font-mono text-[#166534]/80 mt-0.5 line-clamp-2">
-                          {prootConnection.info}
+              <div className="p-4 rounded-xl bg-[#F6F7F9] border border-[#E2E6EC] space-y-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-semibold text-[#0F172A]">
+                      Built-in Phone Linux Terminal (No Termux or PRoot)
+                    </p>
+                    <p className="text-[11px] text-[#64748B] mt-0.5 leading-relaxed">
+                      Runs native <span className="font-mono">bash</span>, <span className="font-mono">git</span>,{' '}
+                      <span className="font-mono">node</span>, <span className="font-mono">npm</span>,{' '}
+                      <span className="font-mono">python3</span>, and <span className="font-mono">pkg</span> directly inside the HandsMobile APK.
+                    </p>
+                  </div>
+                  {localShellStatus?.isNative && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshLocalLinuxStatus()}
+                      disabled={linuxRefreshBusy || linuxInstalling}
+                      aria-label="Refresh Phone Linux status"
+                      className="h-8 px-2.5 text-[11px] font-medium text-[#334155] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      {linuxRefreshBusy ? 'Checking...' : 'Check'}
+                    </button>
+                  )}
+                </div>
+
+                {!localShellStatus?.isNative ? (
+                  <div className="p-3 rounded-lg bg-white border border-[#E2E6EC] space-y-2 text-xs text-[#475569]">
+                    <p className="font-medium text-[#0F172A]">
+                      Available inside the Android APK
+                    </p>
+                    <p className="text-[11px] leading-relaxed">
+                      You are currently viewing the web preview. Install the HandsMobile Android APK (built with{' '}
+                      <span className="font-mono">ai.handsmb</span> &amp; <span className="font-mono">targetSdk 28</span>)
+                      to download and run the built-in Linux toolchain right on your phone without PRoot or root.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div
+                      className={`p-3 rounded-lg border flex flex-wrap items-center justify-between gap-2.5 ${
+                        localShellStatus.ready
+                          ? 'bg-[#F0FDF4] border-[#BBF7D0]'
+                          : 'bg-white border-[#CBD2DC]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className={`text-xs font-semibold ${localShellStatus.ready ? 'text-[#166534]' : 'text-[#0F172A]'}`}>
+                          {localShellStatus.ready
+                            ? `Ready (${localShellStatus.arch} · targetSdk ${localShellStatus.targetSdk})`
+                            : `Not installed yet (${localShellStatus.arch})`}
                         </p>
+                        <p className="text-[11px] font-mono text-[#64748B] truncate mt-0.5">
+                          {localShellStatus.workspaceDir}
+                        </p>
+                      </div>
+
+                      {localShellStatus.ready && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !localShellActive;
+                            onToggleLocalShellActive(next);
+                            onToast(next ? 'Switched workspace to Phone Linux' : 'Switched to Cloud workspace');
+                          }}
+                          className={`h-8 px-3 text-xs font-semibold rounded-lg border cursor-pointer shrink-0 ${
+                            localShellActive
+                              ? 'bg-[#15803D] text-white border-[#15803D]'
+                              : 'bg-white text-[#0F172A] border-[#CBD2DC] hover:bg-[#F0F2F6]'
+                          }`}
+                        >
+                          {localShellActive ? 'Active Mode ✓' : 'Use Phone Linux'}
+                        </button>
                       )}
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onDisconnectProot();
-                      setProotError(null);
-                      onClose();
-                    }}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#B91C1C] bg-white border border-[#FECACA] hover:bg-[#FEF2F2] rounded-lg cursor-pointer shrink-0"
-                  >
-                    <Unplug className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Disconnect</span>
-                  </button>
-                </div>
-              )}
 
-              <div className="p-3.5 rounded-xl bg-[#F6F7F9] border border-[#E2E6EC] space-y-3">
-                <div>
-                  <p className="text-xs font-semibold text-[#0F172A]">
-                    One-command auto-setup & verify (no ZIP)
-                  </p>
-                  <p className="text-[11px] text-[#64748B] mt-0.5">
-                    Installs Ubuntu PRoot, <span className="font-mono">git</span>, <span className="font-mono">node</span>,{' '}
-                    <span className="font-mono">npm</span>, and <span className="font-mono">python3</span>, starts the bridge, and verifies it automatically.
-                  </p>
-                </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {(
+                        [
+                          ['bash', localShellStatus.tools.bash],
+                          ['git', localShellStatus.tools.git],
+                          ['node', localShellStatus.tools.node],
+                          ['npm', localShellStatus.tools.npm],
+                          ['python3', localShellStatus.tools.python3],
+                        ] as const
+                      ).map(([toolName, ver]) => {
+                        const ok = Boolean(ver);
+                        return (
+                          <div
+                            key={toolName}
+                            className={`px-2.5 py-2 rounded-lg border text-[11px] ${
+                              ok
+                                ? 'bg-white border-[#BBF7D0] text-[#166534]'
+                                : 'bg-white border-[#E2E6EC] text-[#64748B]'
+                            }`}
+                          >
+                            <div className="font-mono font-semibold flex items-center justify-between gap-1">
+                              <span>{toolName}</span>
+                              <span>{ok ? '✓' : '—'}</span>
+                            </div>
+                            <p className="font-mono text-[10px] truncate opacity-80 mt-0.5">
+                              {ver || 'Not installed'}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
 
-                <div className="flex items-stretch gap-2">
-                  <pre className="flex-1 min-w-0 overflow-x-auto px-3 py-2 rounded-lg bg-[#0F172A] text-[#F1F5F9] font-mono text-[11px] leading-relaxed">
-                    {oneLineInstallCmd}
-                  </pre>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyInstallCommand()}
-                    aria-label="Copy Termux install command"
-                    className="inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium text-[#0F172A] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer shrink-0"
-                  >
-                    {copiedInstallCmd ? (
-                      <Check className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    <span className="hidden sm:inline">{copiedInstallCmd ? 'Copied' : 'Copy'}</span>
-                  </button>
-                </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleSetupLocalLinux(false)}
+                        disabled={linuxInstalling}
+                        className="inline-flex items-center justify-center gap-2 h-9 px-4 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer disabled:opacity-60"
+                      >
+                        {linuxInstalling ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>
+                          {linuxInstalling
+                            ? 'Installing Linux...'
+                            : localShellStatus.ready
+                              ? 'Verify / Update Packages'
+                              : 'Install Built-in Linux (~110 MB)'}
+                        </span>
+                      </button>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <p className="text-[11px] text-[#475569]">
-                    Or download the single script directly:
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleDownloadProotScript()}
-                      disabled={prootDownload.status === 'downloading'}
-                      className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-60"
-                    >
-                      {prootDownload.status === 'downloading' ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      {localShellStatus.installed && !linuxInstalling && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSetupLocalLinux(true)}
+                          className="h-9 px-3 text-xs font-medium text-[#334155] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer"
+                        >
+                          Clean Reinstall
+                        </button>
                       )}
-                      <span>
-                        {prootDownload.status === 'downloading'
-                          ? `Downloading ${prootDownload.progress}%`
-                          : prootDownload.status === 'done'
-                            ? 'Download again'
-                            : 'Download .sh script'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyFullScript()}
-                      className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#0F172A] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer shrink-0 whitespace-nowrap"
-                    >
-                      {copiedFullScript ? (
-                        <Check className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                      )}
-                      <span>{copiedFullScript ? 'Script copied' : 'Copy script'}</span>
-                    </button>
-                  </div>
-                </div>
+                    </div>
+                  </>
+                )}
 
-                {prootDownload.status !== 'idle' && (
+                {linuxSetupEvent && (
                   <div
                     role="status"
                     className={`p-3 rounded-lg border space-y-2 ${
-                      prootDownload.status === 'error'
+                      linuxSetupEvent.stage === 'error'
                         ? 'bg-[#FEF2F2] border-[#FECACA]'
-                        : prootDownload.status === 'done'
+                        : linuxSetupEvent.stage === 'ready'
                           ? 'bg-[#F0FDF4] border-[#BBF7D0]'
                           : 'bg-[#EFF6FF] border-[#BFDBFE]'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span
-                        className={`font-semibold ${
-                          prootDownload.status === 'error'
+                        className={`font-semibold truncate ${
+                          linuxSetupEvent.stage === 'error'
                             ? 'text-[#B91C1C]'
-                            : prootDownload.status === 'done'
+                            : linuxSetupEvent.stage === 'ready'
                               ? 'text-[#166534]'
                               : 'text-[#1E40AF]'
                         }`}
                       >
-                        {prootDownload.message}
+                        {linuxSetupEvent.message}
                       </span>
-                      <span className="font-mono text-[11px] font-semibold tabular-nums">
-                        {prootDownload.progress}%
+                      <span className="font-mono text-[11px] font-semibold tabular-nums shrink-0">
+                        {linuxSetupEvent.progress}%
                       </span>
                     </div>
-
                     <div className="w-full h-2 rounded-full bg-white/80 border border-[#CBD2DC] overflow-hidden">
                       <div
                         className={`h-full transition-all duration-200 ${
-                          prootDownload.status === 'error'
+                          linuxSetupEvent.stage === 'error'
                             ? 'bg-[#B91C1C]'
-                            : prootDownload.status === 'done'
+                            : linuxSetupEvent.stage === 'ready'
                               ? 'bg-[#15803D]'
                               : 'bg-[#1D4ED8]'
                         }`}
-                        style={{ width: `${prootDownload.progress}%` }}
+                        style={{ width: `${Math.max(0, Math.min(100, linuxSetupEvent.progress))}%` }}
                       />
                     </div>
-
-                    {prootDownload.status === 'done' && (
-                      <div className="space-y-1.5 text-[11px] text-[#166534]">
-                        <p>
-                          Next: open <strong>Termux</strong> and run:
-                        </p>
-                        <pre className="px-2.5 py-1.5 rounded bg-[#0F172A] text-[#F1F5F9] font-mono text-[11px] overflow-x-auto">
-                          termux-setup-storage && bash ~/storage/downloads/install-handsmobile-proot.sh
-                        </pre>
-                        <div className="flex flex-wrap items-center gap-3 pt-0.5">
-                          <a
-                            href={installScriptUrl}
-                            download="install-handsmobile-proot.sh"
-                            className="font-medium text-[#1D4ED8] hover:underline"
-                          >
-                            Direct browser download link
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => setShowScriptPreview((prev) => !prev)}
-                            className="font-medium text-[#334155] hover:underline cursor-pointer"
-                          >
-                            {showScriptPreview ? 'Hide script' : 'View script'}
-                          </button>
-                        </div>
-                      </div>
+                    {linuxLogs.length > 0 && (
+                      <pre className="max-h-36 overflow-y-auto p-2.5 rounded-lg bg-[#0F172A] text-[#E2E8F0] font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-all">
+                        {linuxLogs.join('\n')}
+                      </pre>
                     )}
                   </div>
                 )}
 
-                {showScriptPreview && (
-                  <pre className="max-h-40 overflow-auto p-2.5 rounded-lg bg-[#0F172A] text-[#E2E8F0] font-mono text-[10px] leading-relaxed">
-                    {buildSingleFileProotInstaller()}
-                  </pre>
+                {linuxError && (
+                  <div role="alert" className="flex items-start gap-2 text-xs text-[#B91C1C]">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{linuxError}</span>
+                  </div>
                 )}
               </div>
 
-              <form onSubmit={handleConnectProot} className="space-y-4">
-                <div>
-                  <label htmlFor="proot-bridge-url" className="block text-xs font-medium text-[#334155] mb-1.5">
-                    Ubuntu PRoot bridge URL
-                  </label>
-                  <input
-                    id="proot-bridge-url"
-                    type="text"
-                    value={prootUrlInput}
-                    onChange={(e) => setProotUrlInput(e.target.value)}
-                    placeholder="http://127.0.0.1:4141"
-                    className="w-full h-10 px-3 text-sm font-mono bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white"
-                  />
-                </div>
+              <details className="rounded-xl border border-[#E2E6EC] bg-white p-3.5 space-y-3">
+                <summary className="text-xs font-semibold text-[#334155] cursor-pointer select-none">
+                  Advanced: External Termux Ubuntu PRoot Bridge (Optional)
+                </summary>
 
-                <div>
-                  <label htmlFor="proot-bridge-token" className="block text-xs font-medium text-[#334155] mb-1.5">
-                    Pairing token (printed by Termux)
-                  </label>
-                  <input
-                    id="proot-bridge-token"
-                    type="password"
-                    value={prootTokenInput}
-                    onChange={(e) => setProotTokenInput(e.target.value)}
-                    placeholder="Paste Bearer token"
-                    autoComplete="off"
-                    className="w-full h-10 px-3 text-sm font-mono bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white"
-                  />
-                </div>
+                <div className="pt-3 space-y-4">
+                  {prootConnection && (
+                    <div className="p-3.5 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex items-start gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-[#15803D] mt-0.5 shrink-0" aria-hidden="true" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-[#166534]">
+                            Connected ({prootConnection.engine})
+                          </p>
+                          <p className="text-[11px] font-mono text-[#15803D] truncate">
+                            {prootConnection.baseUrl}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDisconnectProot();
+                          setProotError(null);
+                          onClose();
+                        }}
+                        className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#B91C1C] bg-white border border-[#FECACA] hover:bg-[#FEF2F2] rounded-lg cursor-pointer shrink-0"
+                      >
+                        <Unplug className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Disconnect</span>
+                      </button>
+                    </div>
+                  )}
 
-                <label className="flex items-center gap-2.5 text-xs text-[#334155] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={rememberToken}
-                    onChange={(e) => setRememberToken(e.target.checked)}
-                    className="w-4 h-4 accent-[#1D4ED8] rounded"
-                  />
-                  <span>Remember pairing token on this device</span>
-                </label>
+                  <div className="p-3.5 rounded-xl bg-[#F6F7F9] border border-[#E2E6EC] space-y-3">
+                    <div className="flex items-stretch gap-2">
+                      <pre className="flex-1 min-w-0 overflow-x-auto px-3 py-2 rounded-lg bg-[#0F172A] text-[#F1F5F9] font-mono text-[11px] leading-relaxed">
+                        {oneLineInstallCmd}
+                      </pre>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyInstallCommand()}
+                        aria-label="Copy Termux install command"
+                        className="inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium text-[#0F172A] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer shrink-0"
+                      >
+                        {copiedInstallCmd ? (
+                          <Check className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span className="hidden sm:inline">{copiedInstallCmd ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
 
-                {prootError && (
-                  <div role="alert" className="flex items-start gap-2 text-xs text-[#B91C1C]">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                    <span>{prootError}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <p className="text-[11px] text-[#475569]">
+                        Or download the single script directly:
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadProotScript()}
+                          disabled={prootDownload.status === 'downloading'}
+                          className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-60"
+                        >
+                          {prootDownload.status === 'downloading' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>
+                            {prootDownload.status === 'downloading'
+                              ? `Downloading ${prootDownload.progress}%`
+                              : prootDownload.status === 'done'
+                                ? 'Download again'
+                                : 'Download .sh script'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyFullScript()}
+                          className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#0F172A] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          {copiedFullScript ? (
+                            <Check className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>{copiedFullScript ? 'Script copied' : 'Copy script'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {prootDownload.status !== 'idle' && (
+                      <div
+                        role="status"
+                        className={`p-3 rounded-lg border space-y-2 ${
+                          prootDownload.status === 'error'
+                            ? 'bg-[#FEF2F2] border-[#FECACA]'
+                            : prootDownload.status === 'done'
+                              ? 'bg-[#F0FDF4] border-[#BBF7D0]'
+                              : 'bg-[#EFF6FF] border-[#BFDBFE]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold">{prootDownload.message}</span>
+                          <span className="font-mono text-[11px] font-semibold tabular-nums">
+                            {prootDownload.progress}%
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-white/80 border border-[#CBD2DC] overflow-hidden">
+                          <div
+                            className="h-full bg-[#1D4ED8] transition-all duration-200"
+                            style={{ width: `${prootDownload.progress}%` }}
+                          />
+                        </div>
+                        {prootDownload.status === 'done' && (
+                          <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                            <a
+                              href={installScriptUrl}
+                              download="install-handsmobile-proot.sh"
+                              className="font-medium text-[#1D4ED8] hover:underline"
+                            >
+                              Direct download link
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => setShowScriptPreview((prev) => !prev)}
+                              className="font-medium text-[#334155] hover:underline cursor-pointer"
+                            >
+                              {showScriptPreview ? 'Hide script' : 'View script'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {showScriptPreview && (
+                      <pre className="max-h-40 overflow-auto p-2.5 rounded-lg bg-[#0F172A] text-[#E2E8F0] font-mono text-[10px] leading-relaxed">
+                        {buildSingleFileProotInstaller()}
+                      </pre>
+                    )}
                   </div>
-                )}
 
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="h-9 px-3.5 text-xs font-medium text-[#475569] bg-[#F0F2F6] hover:bg-[#E2E6EC] rounded-lg cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={testingProot}
-                    className="h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer disabled:opacity-60"
-                  >
-                    {testingProot ? 'Connecting...' : 'Connect PRoot'}
-                  </button>
+                  <form onSubmit={handleConnectProot} className="space-y-3">
+                    <div>
+                      <label htmlFor="proot-bridge-url" className="block text-xs font-medium text-[#334155] mb-1">
+                        Ubuntu PRoot bridge URL
+                      </label>
+                      <input
+                        id="proot-bridge-url"
+                        type="text"
+                        value={prootUrlInput}
+                        onChange={(e) => setProotUrlInput(e.target.value)}
+                        placeholder="http://127.0.0.1:4141"
+                        className="w-full h-9 px-3 text-xs font-mono bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="proot-bridge-token" className="block text-xs font-medium text-[#334155] mb-1">
+                        Pairing token (printed by Termux)
+                      </label>
+                      <input
+                        id="proot-bridge-token"
+                        type="password"
+                        value={prootTokenInput}
+                        onChange={(e) => setProotTokenInput(e.target.value)}
+                        placeholder="Paste Bearer token"
+                        autoComplete="off"
+                        className="w-full h-9 px-3 text-xs font-mono bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A]"
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={rememberToken}
+                        onChange={(e) => setRememberToken(e.target.checked)}
+                        className="w-4 h-4 accent-[#1D4ED8] rounded"
+                      />
+                      <span>Remember pairing token on this device</span>
+                    </label>
+                    {prootError && (
+                      <div role="alert" className="flex items-start gap-2 text-xs text-[#B91C1C]">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>{prootError}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={testingProot}
+                        className="h-9 px-4 text-xs font-medium text-white bg-[#0F172A] hover:bg-[#1E293B] rounded-lg cursor-pointer disabled:opacity-60"
+                      >
+                        {testingProot ? 'Connecting...' : 'Connect PRoot'}
+                      </button>
+                    </div>
+                  </form>
                 </div>
-              </form>
-
-              <p className="text-[11px] text-[#64748B] leading-relaxed">
-                Android 12+ tip: If Termux closes with <span className="font-mono">signal 9</span> during heavy builds, turn on
-                <strong> Disable child process restrictions</strong> in Developer Options and set Termux battery mode to Unrestricted.
-              </p>
+              </details>
             </>
           )}
 
@@ -1015,9 +1236,9 @@ export function SettingsModal({
               </div>
 
               <div className="space-y-1.5">
-                <p className="font-semibold text-[#0F172A]">2. Replacing older builds</p>
+                <p className="font-semibold text-[#0F172A]">2. Built-in Phone Linux &amp; clean installs</p>
                 <p className="text-[#475569]">
-                  If your phone already has an older APK built before the shared debug keystore was added, uninstall that old copy once before installing the new build. After that, every new build updates directly in place without package conflicts.
+                  This build uses package ID <span className="font-mono">ai.handsmb</span> and <span className="font-mono">targetSdk 28</span> so Android can execute downloaded Linux binaries directly inside the app. If you had an earlier <span className="font-mono">com.handsmobile.app</span> build installed, you can remove that older copy once; all future <span className="font-mono">ai.handsmb</span> builds update smoothly in place.
                 </p>
               </div>
             </div>

@@ -4,7 +4,7 @@ import { AgentChatPane } from './components/AgentChatPane';
 import { AgentHeader } from './components/AgentHeader';
 import { FileSidebar } from './components/FileSidebar';
 import { OpenHandsConnection, OpenHandsModal } from './components/OpenHandsModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { WorkspacePane } from './components/WorkspacePane';
 import {
   AppSettings,
@@ -17,6 +17,16 @@ import {
   saveAppSettings,
   type GithubReleaseRecord,
 } from './lib/appConfig';
+import {
+  type LocalShellStatus,
+  getLocalShellStatus,
+  localShellDeleteFile,
+  localShellExec,
+  localShellListFiles,
+  localShellReadFile,
+  localShellWriteFile,
+  runLocalShellAgentTurn,
+} from './lib/localShellClient';
 import {
   ProotConnection,
   prootDeleteFile,
@@ -166,6 +176,9 @@ export default function App() {
 
   const [appSettings, setAppSettings] = useState<AppSettings>(() => loadAppSettings());
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('updates');
+  const [localShellStatus, setLocalShellStatus] = useState<LocalShellStatus | null>(null);
+  const [localShellActive, setLocalShellActive] = useState(false);
   const [prootConnection, setProotConnection] = useState<ProotConnection | null>(null);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
 
@@ -215,6 +228,15 @@ export default function App() {
 
   const loadFiles = useCallback(
     async (projectId: string) => {
+      if (localShellActive) {
+        try {
+          const list = await localShellListFiles();
+          setFiles(list);
+        } catch {
+          showToast('Unable to list files from Phone Linux workspace.');
+        }
+        return;
+      }
       if (prootConnection) {
         try {
           const list = await prootListFiles(prootConnection);
@@ -243,11 +265,22 @@ export default function App() {
       const data = (await res.json()) as { files: WorkspaceFileEntry[] };
       setFiles(data.files ?? []);
     },
-    [openHands, prootConnection, appSettings.backendUrl, showToast]
+    [localShellActive, openHands, prootConnection, appSettings.backendUrl, showToast]
   );
 
   const loadFileContent = useCallback(
     async (projectId: string, filePath: string) => {
+      if (localShellActive) {
+        try {
+          const data = await localShellReadFile(filePath);
+          setSelectedPath(data.path);
+          setEditorContent(data.content);
+          setSavedContent(data.content);
+        } catch {
+          showToast('Unable to read file from Phone Linux workspace.');
+        }
+        return;
+      }
       if (prootConnection) {
         try {
           const data = await prootReadFile(prootConnection, filePath);
@@ -298,7 +331,7 @@ export default function App() {
       setEditorContent(data.content);
       setSavedContent(data.content);
     },
-    [openHands, prootConnection, appSettings.backendUrl, showToast]
+    [localShellActive, openHands, prootConnection, appSettings.backendUrl, showToast]
   );
 
   const loadSnapshots = useCallback(
@@ -383,6 +416,14 @@ export default function App() {
 
   useEffect(() => {
     void loadProjects(null);
+    void getLocalShellStatus().then((status) => {
+      setLocalShellStatus(status);
+      if (status.isNative && status.ready) {
+        setLocalShellActive(true);
+        setWorkspaceTab('terminal');
+        void localShellListFiles().then(setFiles).catch(() => {});
+      }
+    });
     // Initial boot load
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -541,13 +582,20 @@ export default function App() {
   }, [openHands, activeProjectId, loadOpenHandsEvents, loadFiles]);
 
   async function handleSelectFile(filePath: string) {
-    if (!activeProjectId) return;
+    if (!activeProjectId && !localShellActive && !prootConnection) return;
     await loadFileContent(activeProjectId, filePath);
     setWorkspaceTab('code');
     setMobilePane('workspace');
   }
 
   async function handleCreateFile(filePath: string) {
+    if (localShellActive) {
+      const written = await localShellWriteFile(filePath, '');
+      await loadFiles(activeProjectId);
+      await loadFileContent(activeProjectId, written.path);
+      setWorkspaceTab('code');
+      return;
+    }
     if (prootConnection) {
       const written = await prootWriteFile(prootConnection, filePath, '');
       await loadFiles(activeProjectId);
@@ -579,6 +627,21 @@ export default function App() {
   }
 
   async function handleSaveFile() {
+    if (localShellActive && selectedPath) {
+      setSavingFile(true);
+      try {
+        await localShellWriteFile(selectedPath, editorContent);
+        setSavedContent(editorContent);
+        setSavedNotice(true);
+        setTimeout(() => setSavedNotice(false), 1800);
+        await loadFiles(activeProjectId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to save file.');
+      } finally {
+        setSavingFile(false);
+      }
+      return;
+    }
     if (prootConnection && selectedPath) {
       setSavingFile(true);
       try {
@@ -625,6 +688,21 @@ export default function App() {
   }
 
   async function handleDeleteFile(filePath: string) {
+    if (localShellActive) {
+      try {
+        await localShellDeleteFile(filePath);
+        if (selectedPath === filePath) {
+          setSelectedPath(null);
+          setEditorContent('');
+          setSavedContent('');
+        }
+        await loadFiles(activeProjectId);
+        showToast(`Deleted ${filePath}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to delete file.');
+      }
+      return;
+    }
     if (prootConnection) {
       try {
         await prootDeleteFile(prootConnection, filePath);
@@ -722,6 +800,44 @@ export default function App() {
   }
 
   async function handleRunCommand(command: string) {
+    if (localShellActive) {
+      const targetKey = activeProjectId || 'phone-linux';
+      setRunningCommand(true);
+      try {
+        const result = await localShellExec(command);
+        const entry: TerminalEntry = {
+          id: makeId(),
+          command,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          exitCode: result.exitCode,
+          timestamp: nowLabel(),
+          source: 'user',
+        };
+        setTerminalByProject((prev) => ({
+          ...prev,
+          [targetKey]: [...(prev[targetKey] ?? []), entry],
+        }));
+        await loadFiles(activeProjectId);
+      } catch (err) {
+        const entry: TerminalEntry = {
+          id: makeId(),
+          command,
+          stdout: '',
+          stderr: err instanceof Error ? err.message : 'Phone Linux command failed.',
+          exitCode: 1,
+          timestamp: nowLabel(),
+          source: 'user',
+        };
+        setTerminalByProject((prev) => ({
+          ...prev,
+          [targetKey]: [...(prev[targetKey] ?? []), entry],
+        }));
+      } finally {
+        setRunningCommand(false);
+      }
+      return;
+    }
     if (prootConnection) {
       const targetKey = activeProjectId || 'proot';
       setRunningCommand(true);
@@ -894,19 +1010,34 @@ export default function App() {
   }
 
   async function handleDownloadZip() {
-    if (!activeProjectId) return;
+    if (!activeProjectId && !localShellActive && !prootConnection) return;
     setDownloading(true);
     try {
       const zip = new JSZip();
       const project = projects.find((p) => p.id === activeProjectId);
-      const slug =
-        (project?.name || activeProjectId)
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-+|-+$/g, '') || 'project';
+      const slug = localShellActive
+        ? 'phone-linux-workspace'
+        : (project?.name || activeProjectId)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'project';
 
       for (const file of files) {
-        if (openHands) {
+        if (localShellActive) {
+          try {
+            const data = await localShellReadFile(file.path);
+            zip.file(`${slug}/${file.path}`, data.content);
+          } catch {
+            // Skip unreadable binary files over 2MB text limit
+          }
+        } else if (prootConnection) {
+          try {
+            const data = await prootReadFile(prootConnection, file.path);
+            zip.file(`${slug}/${file.path}`, data.content);
+          } catch {
+            // Skip unreadable files
+          }
+        } else if (openHands) {
           const res = await fetch(
             resolveApiUrl('/api/openhands/conversations/file', appSettings.backendUrl),
             {
@@ -959,6 +1090,101 @@ export default function App() {
 
   async function handleSendPrompt(promptText: string) {
     if (agentRunning) return;
+
+    // Built-in Phone Linux Engine mode (direct Android Termux runtime inside ai.handsmb)
+    if (localShellActive) {
+      const targetKey = activeProjectId || 'phone-linux';
+      const priorMessages = messagesByProject[targetKey] ?? [];
+      setMessagesByProject((prev) => ({
+        ...prev,
+        [targetKey]: [
+          ...(prev[targetKey] ?? []),
+          { id: makeId(), role: 'user', content: promptText, timestamp: nowLabel() },
+        ],
+      }));
+      setAgentRunning(true);
+      setLiveSteps([]);
+
+      const collectedSteps: AgentToolStep[] = [];
+      const controller = new AbortController();
+      agentAbortRef.current = controller;
+
+      try {
+        const result = await runLocalShellAgentTurn({
+          arch: localShellStatus?.arch,
+          backendUrl: appSettings.backendUrl,
+          message: promptText,
+          history: priorMessages.map((m) => ({ role: m.role, content: m.content })),
+          signal: controller.signal,
+          callbacks: {
+            onToolStart: (step) => {
+              collectedSteps.push(step);
+              setLiveSteps([...collectedSteps]);
+            },
+            onToolFinish: (finished) => {
+              const idx = collectedSteps.findIndex((s) => s.id === finished.id);
+              if (idx !== -1) collectedSteps[idx] = finished;
+              else collectedSteps.push(finished);
+              setLiveSteps([...collectedSteps]);
+            },
+            onFilesChanged: () => {
+              void loadFiles(targetKey);
+            },
+            onTerminalEntry: (entry) => {
+              setTerminalByProject((prev) => ({
+                ...prev,
+                [targetKey]: [
+                  ...(prev[targetKey] ?? []),
+                  { id: makeId(), ...entry, timestamp: nowLabel(), source: 'agent' },
+                ],
+              }));
+            },
+          },
+        });
+
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [targetKey]: [
+            ...(prev[targetKey] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: result.text,
+              toolSteps: [...collectedSteps],
+              sources: result.sources,
+              timestamp: nowLabel(),
+            },
+          ],
+        }));
+        await loadFiles(targetKey);
+      } catch (err) {
+        const cancelled = err instanceof Error && err.name === 'AbortError';
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [targetKey]: [
+            ...(prev[targetKey] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: cancelled
+                ? 'Stopped before finishing.'
+                : err instanceof Error
+                  ? err.message
+                  : 'Phone Linux agent error.',
+              toolSteps: [...collectedSteps],
+              timestamp: nowLabel(),
+              cancelled,
+              error: !cancelled,
+            },
+          ],
+        }));
+      } finally {
+        agentAbortRef.current = null;
+        setAgentRunning(false);
+        setLiveSteps([]);
+      }
+      return;
+    }
 
     // Local Ubuntu PRoot Engine mode (phone executes git/npm/python3/bash via Termux bridge)
     if (prootConnection) {
@@ -1418,8 +1644,9 @@ export default function App() {
     void handleSendPrompt(prompt);
   }
 
-  const messages = messagesByProject[activeProjectId] ?? [];
-  const terminalEntries = terminalByProject[activeProjectId] ?? [];
+  const activeStateKey = activeProjectId || (localShellActive ? 'phone-linux' : 'proot');
+  const messages = messagesByProject[activeStateKey] ?? [];
+  const terminalEntries = terminalByProject[activeStateKey] ?? [];
   const availableSnapshotIds = new Set(snapshotIdsByProject[activeProjectId] ?? []);
 
   return (
@@ -1447,9 +1674,17 @@ export default function App() {
         onMobilePaneChange={setMobilePane}
         openHandsConnected={Boolean(openHands)}
         prootConnected={Boolean(prootConnection)}
+        localShellConnected={localShellActive}
         onOpenOpenHands={() => setShowOpenHandsModal(true)}
+        onOpenLinuxSettings={() => {
+          setSettingsInitialTab('linux');
+          setShowSettingsModal(true);
+        }}
         hasUpdate={Boolean(updateResult?.hasUpdate)}
-        onOpenSettings={() => setShowSettingsModal(true)}
+        onOpenSettings={() => {
+          setSettingsInitialTab('updates');
+          setShowSettingsModal(true);
+        }}
       />
 
       {toast && (
@@ -1483,7 +1718,7 @@ export default function App() {
             onSend={handleSendPrompt}
             onStop={handleStopAgent}
             onClearChat={() =>
-              setMessagesByProject((prev) => ({ ...prev, [activeProjectId]: [] }))
+              setMessagesByProject((prev) => ({ ...prev, [activeStateKey]: [] }))
             }
             availableSnapshotIds={availableSnapshotIds}
             onUndoSnapshot={handleUndoSnapshot}
@@ -1530,6 +1765,7 @@ export default function App() {
         onClose={() => setShowOpenHandsModal(false)}
         connection={openHands}
         onConnect={(conn) => {
+          setLocalShellActive(false);
           setProotConnection(null);
           setOpenHands(conn);
           setWorkspaceTab('terminal');
@@ -1546,6 +1782,7 @@ export default function App() {
 
       <SettingsModal
         open={showSettingsModal}
+        initialTab={settingsInitialTab}
         onClose={() => setShowSettingsModal(false)}
         settings={appSettings}
         onSaveSettings={(next) => {
@@ -1556,8 +1793,23 @@ export default function App() {
             void loadProjects(null, next.backendUrl);
           }
         }}
+        localShellStatus={localShellStatus}
+        localShellActive={localShellActive}
+        onLocalShellStatusChange={setLocalShellStatus}
+        onToggleLocalShellActive={(active) => {
+          setLocalShellActive(active);
+          if (active) {
+            setOpenHands(null);
+            setProotConnection(null);
+            setWorkspaceTab('terminal');
+          } else {
+            setWorkspaceTab('preview');
+          }
+          void loadFiles(activeProjectId);
+        }}
         prootConnection={prootConnection}
         onConnectProot={(conn) => {
+          setLocalShellActive(false);
           setOpenHands(null);
           setProotConnection(conn);
           setWorkspaceTab('terminal');

@@ -24,7 +24,9 @@ interface AgentHeaderProps {
   onMobilePaneChange: (pane: MobilePane) => void;
   openHandsConnected: boolean;
   prootConnected: boolean;
+  localShellConnected: boolean;
   onOpenOpenHands: () => void;
+  onOpenLinuxSettings: () => void;
   hasUpdate: boolean;
   onOpenSettings: () => void;
 }
@@ -48,7 +50,9 @@ export function AgentHeader({
   onMobilePaneChange,
   openHandsConnected,
   prootConnected,
+  localShellConnected,
   onOpenOpenHands,
+  onOpenLinuxSettings,
   hasUpdate,
   onOpenSettings,
 }: AgentHeaderProps) {
@@ -75,7 +79,7 @@ export function AgentHeader({
               </option>
             ))}
           </select>
-          {!openHandsConnected && !prootConnected && activeProjectId && (
+          {!openHandsConnected && !prootConnected && !localShellConnected && activeProjectId && (
             <>
               <button
                 type="button"
@@ -122,10 +126,20 @@ export function AgentHeader({
               {openHandsConnected ? 'OpenHands live' : 'OpenHands'}
             </span>
           </button>
-          {prootConnected && (
+          {localShellConnected && (
             <button
               type="button"
-              onClick={onOpenSettings}
+              onClick={onOpenLinuxSettings}
+              aria-label="Phone Linux terminal active"
+              className="hidden sm:inline-flex items-center justify-center gap-1.5 h-9 px-2.5 text-xs font-medium rounded-lg border bg-[#F0FDF4] border-[#BBF7D0] text-[#166534] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Phone Linux</span>
+            </button>
+          )}
+          {prootConnected && !localShellConnected && (
+            <button
+              type="button"
+              onClick={onOpenLinuxSettings}
               aria-label="Ubuntu PRoot connected"
               className="hidden sm:inline-flex items-center justify-center gap-1.5 h-9 px-2.5 text-xs font-medium rounded-lg border bg-[#F0FDF4] border-[#BBF7D0] text-[#166534] whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -139,7 +153,7 @@ export function AgentHeader({
             type="button"
             onClick={onOpenSettings}
             aria-label={hasUpdate ? 'Open settings (update available)' : 'Open settings and updates'}
-            title={hasUpdate ? 'Update available — open Settings' : 'Settings, PRoot & Updates'}
+            title={hasUpdate ? 'Update available — open Settings' : 'Settings, Phone Linux & Updates'}
             className="relative inline-flex items-center justify-center h-9 w-9 text-[#334155] hover:text-[#0F172A] bg-[#F6F7F9] hover:bg-[#E2E6EC] border border-[#E2E6EC] rounded-lg transition-colors shrink-0 cursor-pointer"
           >
             <Settings className="w-4 h-4" aria-hidden="true" />

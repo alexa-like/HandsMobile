@@ -62,7 +62,7 @@ jobs:
             npx cap add android
           fi
 
-      - name: Configure Android permissions, loopback PRoot security, consistent signing key, and ApkUpdater plugin
+      - name: Configure Android permissions, targetSdk 28 native Linux runtime, consistent signing key, and plugins
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
@@ -84,9 +84,15 @@ jobs:
           mkdir -p android/app/src/main/res/xml
           cp android-template/network_security_config.xml android/app/src/main/res/xml/network_security_config.xml
           cp android-template/file_paths.xml android/app/src/main/res/xml/file_paths.xml
-          mkdir -p android/app/src/main/java/com/handsmobile/app
-          cp android-template/ApkUpdaterPlugin.java android/app/src/main/java/com/handsmobile/app/ApkUpdaterPlugin.java
-          cp android-template/MainActivity.java android/app/src/main/java/com/handsmobile/app/MainActivity.java
+
+          rm -rf android/app/src/main/java/com/handsmobile
+          mkdir -p android/app/src/main/java/ai/handsmb
+          cp android-template/ApkUpdaterPlugin.java android/app/src/main/java/ai/handsmb/ApkUpdaterPlugin.java
+          cp android-template/MainActivity.java android/app/src/main/java/ai/handsmb/MainActivity.java
+          cp android-template/TermuxRelocation.java android/app/src/main/java/ai/handsmb/TermuxRelocation.java
+          cp android-template/RelocateCli.java android/app/src/main/java/ai/handsmb/RelocateCli.java
+          cp android-template/BootstrapInstaller.java android/app/src/main/java/ai/handsmb/BootstrapInstaller.java
+          cp android-template/LocalShellPlugin.java android/app/src/main/java/ai/handsmb/LocalShellPlugin.java
 
           node -e '
             const fs = require("fs");
@@ -99,25 +105,40 @@ jobs:
                 "    <uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />\n    <application"
               );
             }
-            if (!xml.includes("network_security_config")) {
-              xml = xml.replace(
-                "<application",
-                "<application\n        android:networkSecurityConfig=\"@xml/network_security_config\""
-              );
-            }
             if (!xml.includes("android.permission.INTERNET")) {
               xml = xml.replace(
                 "<application",
                 "    <uses-permission android:name=\"android.permission.INTERNET\" />\n    <application"
               );
             }
+            if (!xml.includes("network_security_config")) {
+              xml = xml.replace(
+                "<application",
+                "<application\n        android:networkSecurityConfig=\"@xml/network_security_config\""
+              );
+            }
+            if (!xml.includes("extractNativeLibs")) {
+              xml = xml.replace(
+                "<application",
+                "<application\n        android:extractNativeLibs=\"true\""
+              );
+            }
             fs.writeFileSync(manifestPath, xml, "utf-8");
+
+            // Set targetSdkVersion = 28 (keeps compileSdkVersion = 35) so Android W^X does not block executing binaries in files/usr/bin
+            const varsPath = "android/variables.gradle";
+            if (fs.existsSync(varsPath)) {
+              let varsGradle = fs.readFileSync(varsPath, "utf-8");
+              varsGradle = varsGradle.replace(/targetSdkVersion\s*=\s*\d+/g, "targetSdkVersion = 28");
+              fs.writeFileSync(varsPath, varsGradle, "utf-8");
+            }
 
             // Stamp versionName, versionCode, deterministic JKS debug signingConfig, and androidx.core
             const gradlePath = "android/app/build.gradle";
             let gradle = fs.readFileSync(gradlePath, "utf-8");
             gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${process.env.APP_VERSION_CODE}`);
             gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${process.env.APP_VERSION}"`);
+            gradle = gradle.replace(/targetSdkVersion\s+\d+/g, "targetSdkVersion 28");
             if (!gradle.includes("handsmobile-debug-signing")) {
               const debugSigningBlock = [
                 "    // handsmobile-debug-signing",

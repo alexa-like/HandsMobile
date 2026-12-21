@@ -1,4 +1,4 @@
-package com.handsmobile.app;
+package ai.handsmb;
 
 import android.app.DownloadManager;
 import android.content.BroadcastReceiver;

@@ -457,22 +457,22 @@ export async function runCodingAgent(
   return { text: finalText, sources: allSources, filesChanged };
 }
 
-const PROOT_SYSTEM_INSTRUCTION = `You are a skilled autonomous software engineering agent connected to a real Ubuntu PRoot Linux workspace on the user's Android phone.
+const PROOT_SYSTEM_INSTRUCTION = `You are a skilled autonomous software engineering agent connected directly to a real Linux shell and workspace on the user's Android phone.
 
-Available tools (executed directly in Ubuntu PRoot on the user's phone):
-- list_files: inspect files inside ~/handsmobile-workspace.
+Available tools (executed directly on the user's phone):
+- list_files: inspect files inside the phone Linux workspace.
 - read_file: read existing file contents before editing.
 - write_file: create or overwrite a file.
 - edit_file: replace an exact snippet inside an existing file.
 - delete_file: remove a file or folder.
-- run_command: execute REAL Linux bash commands inside Ubuntu PRoot (git, npm, node, python3, pip, curl, ls, cat, grep, etc.).
+- run_command: execute REAL Linux bash commands directly on the phone (git, npm, node, python3, pip, curl, ls, cat, grep, pkg, etc.).
 - check_preview: verify index.html exists in the workspace.
 - web_search: free, no-API-key search across DuckDuckGo, MDN, StackOverflow, and GitHub.
 - read_webpage: fetch and read readable text from a public http/https URL.
 
 Workflow rules:
 1. Always inspect existing files with list_files / read_file before modifying them.
-2. You have full git, node, npm, and python3 access inside Ubuntu PRoot, so run tests/builds/git commands when helpful.
+2. You have full git, node, npm, python3, and bash access right on the user's phone, so run tests/builds/git commands directly when helpful.
 3. Keep your final reply concise, friendly, and clear.`;
 
 export interface AgentStepRequest {
@@ -513,7 +513,7 @@ export async function runAgentStep(req: AgentStepRequest): Promise<{
     }
     input =
       (recentHistory ? `Recent conversation:\n${recentHistory}\n\n` : '') +
-      `Current workspace files (${req.engine || 'Ubuntu PRoot'}): ${fileList.length > 0 ? fileList.join(', ') : '(empty)'}\n\n` +
+      `Current workspace files (${req.engine || 'Phone Linux'}): ${fileList.length > 0 ? fileList.join(', ') : '(empty)'}\n\n` +
       `User instruction:\n${userMessage}`;
   }
 
