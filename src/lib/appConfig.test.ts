@@ -143,3 +143,22 @@ test('evaluateGithubReleases picks rolling latest build APK over older tagged ve
   assert.equal(result.latestBuild, 1007);
   assert.equal(result.apkAsset?.name, 'HandsMobile-v1.0.0-b1007-debug.apk');
 });
+
+import { parseGithubExpandedAssetsHtml } from './appConfig.ts';
+
+test('parseGithubExpandedAssetsHtml extracts APK URL and size from GitHub expanded_assets HTML', () => {
+  const html = `
+    <li>
+      <a href="/alice/HandsMobile/releases/download/latest/HandsMobile-v1.0.0-b1022-debug.apk">HandsMobile-v1.0.0-b1022-debug.apk</a>
+      <span>48.5 MB</span>
+    </li>
+  `;
+  const assets = parseGithubExpandedAssetsHtml('alice/HandsMobile', 'latest', html);
+  assert.equal(assets.length, 1);
+  assert.equal(assets[0].name, 'HandsMobile-v1.0.0-b1022-debug.apk');
+  assert.equal(
+    assets[0].browser_download_url,
+    'https://github.com/alice/HandsMobile/releases/download/latest/HandsMobile-v1.0.0-b1022-debug.apk'
+  );
+  assert.ok(assets[0].size > 48 * 1024 * 1024);
+});

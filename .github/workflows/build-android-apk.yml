@@ -197,6 +197,13 @@ jobs:
           fi
           echo "apk_file=$OUT_APK" >> "$GITHUB_OUTPUT"
           ls -lh "../$OUT_APK"
+          BUILD_TOOLS_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/35.0.0"
+          if [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            "$BUILD_TOOLS_DIR/apksigner" verify --print-certs "../$OUT_APK"
+          fi
+          if [ -x "$BUILD_TOOLS_DIR/aapt2" ]; then
+            "$BUILD_TOOLS_DIR/aapt2" dump badging "../$OUT_APK" | head -n 5 || true
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

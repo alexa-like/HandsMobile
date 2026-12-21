@@ -25,6 +25,7 @@ import { runAgentStep, runCodingAgent, type AgentHistoryMessage } from './src/li
 import {
   evaluateGithubReleases,
   normalizeGithubRepo,
+  parseGithubExpandedAssetsHtml,
   type GithubReleaseRecord,
 } from './src/lib/appConfig.ts';
 import { fetchWebPage, searchFreeWeb, type SearchSourceFilter } from './src/lib/freeWebSearch.ts';
@@ -266,27 +267,68 @@ async function createServer() {
           signal: controller.signal,
         }
       );
+      if (upstream.ok) {
+        const releases = (await upstream.json()) as GithubReleaseRecord[];
+        const evaluated = evaluateGithubReleases({
+          repo: check.repo,
+          releases: Array.isArray(releases) ? releases : [],
+          currentVersion,
+          currentBuild,
+          currentCommit,
+        });
+        res.json(evaluated);
+        return;
+      }
+
       if (upstream.status === 404) {
         res.status(404).json({
           error: `Repository ${check.repo} could not be accessed. Make sure it is public so the APK updater can read Releases.`,
         });
         return;
       }
-      if (!upstream.ok) {
-        res.status(upstream.status).json({
-          error: `GitHub API returned HTTP ${upstream.status} while checking releases.`,
-        });
-        return;
+
+      // Rate-limit / CDN fallback via public HTML release pages (no REST API quota)
+      const [tagHtmlRes, assetsHtmlRes] = await Promise.all([
+        fetch(`https://github.com/${check.repo}/releases/tag/latest`, {
+          headers: { 'User-Agent': 'HandsMobile-Updater/1.0' },
+          signal: controller.signal,
+        }).catch(() => null),
+        fetch(`https://github.com/${check.repo}/releases/expanded_assets/latest`, {
+          headers: { 'User-Agent': 'HandsMobile-Updater/1.0' },
+          signal: controller.signal,
+        }).catch(() => null),
+      ]);
+
+      if (assetsHtmlRes && assetsHtmlRes.ok) {
+        const assetsHtml = await assetsHtmlRes.text();
+        const parsedAssets = parseGithubExpandedAssetsHtml(check.repo, 'latest', assetsHtml);
+        if (parsedAssets.length > 0) {
+          const tagHtml = tagHtmlRes && tagHtmlRes.ok ? await tagHtmlRes.text() : '';
+          const titleMatch = tagHtml.match(/<title>([^<]+)<\/title>/i);
+          const fallbackReleases: GithubReleaseRecord[] = [
+            {
+              tag_name: 'latest',
+              name: titleMatch?.[1]?.replace(/^Release\s+/i, '').split('·')[0].trim() || parsedAssets[0].name,
+              html_url: `https://github.com/${check.repo}/releases/tag/latest`,
+              assets: parsedAssets,
+            },
+          ];
+          res.json(
+            evaluateGithubReleases({
+              repo: check.repo,
+              releases: fallbackReleases,
+              currentVersion,
+              currentBuild,
+              currentCommit,
+            })
+          );
+          return;
+        }
       }
-      const releases = (await upstream.json()) as GithubReleaseRecord[];
-      const evaluated = evaluateGithubReleases({
-        repo: check.repo,
-        releases: Array.isArray(releases) ? releases : [],
-        currentVersion,
-        currentBuild,
-        currentCommit,
+
+      res.status(upstream.status).json({
+        error: `GitHub API returned HTTP ${upstream.status} while checking releases.`,
       });
-      res.json(evaluated);
     } catch (err) {
       res.status(502).json({
         error:

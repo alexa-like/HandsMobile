@@ -482,14 +482,46 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export interface ApkUpdateProgressEvent {
+  stage: 'permission' | 'downloading' | 'verifying' | 'ready' | 'installing' | 'error' | 'cancelled';
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  fileName: string;
+  message: string;
+  conflictReason?: 'signature' | 'package' | 'downgrade' | 'corrupt' | 'network' | 'installer' | string;
+}
+
 export interface NativeApkUpdaterBridge {
   isSupported?: () => boolean;
-  downloadAndInstall: (options: { url: string; fileName: string }) => Promise<{
+  downloadAndInstall: (options: {
+    url: string;
+    fileName: string;
+    expectedSize?: number;
+  }) => Promise<{
     started?: boolean;
     needsPermission?: boolean;
     message?: string;
   }>;
-  getAppVersion?: () => Promise<{ version: string; build?: number }>;
+  cancelDownload?: () => Promise<{ cancelled?: boolean }>;
+  openDownloadedInstaller?: () => Promise<{
+    opened?: boolean;
+    needsPermission?: boolean;
+    message?: string;
+  }>;
+  getAppVersion?: () => Promise<{
+    version: string;
+    build?: number;
+    packageId?: string;
+    signingSha256?: string;
+    canInstallPackages?: boolean;
+    hasReadyInstaller?: boolean;
+  }>;
+  addListener?: (
+    eventName: 'updateProgress',
+    listenerFunc: (event: ApkUpdateProgressEvent) => void
+  ) => Promise<{ remove: () => Promise<void> | void }> | { remove: () => void };
 }
 
 export function getNativeApkUpdater(): NativeApkUpdaterBridge | null {
@@ -508,11 +540,32 @@ export function getNativeApkUpdater(): NativeApkUpdaterBridge | null {
   return null;
 }
 
-export async function getInstalledAppIdentity(): Promise<{
+export async function subscribeApkUpdateProgress(
+  listener: (event: ApkUpdateProgressEvent) => void
+): Promise<() => Promise<void> | void> {
+  const updater = getNativeApkUpdater();
+  if (!updater?.addListener) {
+    return () => {};
+  }
+  try {
+    const handle = await updater.addListener('updateProgress', listener);
+    return () => handle?.remove?.();
+  } catch {
+    return () => {};
+  }
+}
+
+export interface InstalledAppIdentity {
   version: string;
   build: number;
   commit: string;
-}> {
+  packageId?: string;
+  signingSha256?: string;
+  canInstallPackages?: boolean;
+  hasReadyInstaller?: boolean;
+}
+
+export async function getInstalledAppIdentity(): Promise<InstalledAppIdentity> {
   const fallbackVersion = getAppVersion();
   const fallbackBuild = getAppBuild();
   const commit = getAppCommit();
@@ -528,6 +581,12 @@ export async function getInstalledAppIdentity(): Promise<{
             ? Math.floor(info.build)
             : fallbackBuild,
         commit,
+        packageId: typeof info?.packageId === 'string' ? info.packageId : undefined,
+        signingSha256: typeof info?.signingSha256 === 'string' ? info.signingSha256 : undefined,
+        canInstallPackages:
+          typeof info?.canInstallPackages === 'boolean' ? info.canInstallPackages : undefined,
+        hasReadyInstaller:
+          typeof info?.hasReadyInstaller === 'boolean' ? info.hasReadyInstaller : undefined,
       };
     } catch {
       // Fallback to Vite-baked identity
@@ -539,4 +598,53 @@ export async function getInstalledAppIdentity(): Promise<{
     build: fallbackBuild,
     commit,
   };
+}
+
+/**
+ * Parses APK asset links from GitHub's non-API `releases/expanded_assets/<tag>` HTML fragment
+ * as a zero-rate-limit fallback if `api.github.com` hits an unauthenticated quota limit.
+ */
+export function parseGithubExpandedAssetsHtml(
+  repo: string,
+  tag: string,
+  html: string
+): GithubReleaseAsset[] {
+  const cleanRepo = repo.replace(/^\/+|\/+$/g, '');
+  const escapedRepo = cleanRepo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(
+    `href=["']([^"']*\\/${escapedRepo}\\/releases\\/download\\/[^"']+\\.apk)["']`,
+    'gi'
+  );
+
+  const seen = new Set<string>();
+  const assets: GithubReleaseAsset[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(html)) !== null) {
+    const rawHref = match[1];
+    const url = rawHref.startsWith('http') ? rawHref : `https://github.com${rawHref}`;
+    if (seen.has(url)) continue;
+    seen.add(url);
+
+    const fileName = decodeURIComponent(url.split('/').pop() || `HandsMobile-${tag}.apk`);
+    // Try reading nearby size text (e.g. "45.2 MB" or "48000 KB") inside the following list block
+    const snippet = html.slice(match.index, Math.min(html.length, match.index + 650));
+    const sizeMatch = snippet.match(/(\d+(?:\.\d+)?)\s*(MB|KB|Bytes?)\b/i);
+    let size = 0;
+    if (sizeMatch) {
+      const val = Number(sizeMatch[1]);
+      const unit = sizeMatch[2].toUpperCase();
+      if (Number.isFinite(val)) {
+        if (unit === 'MB') size = Math.round(val * 1024 * 1024);
+        else if (unit === 'KB') size = Math.round(val * 1024);
+        else size = Math.round(val);
+      }
+    }
+
+    assets.push({
+      name: fileName,
+      browser_download_url: url,
+      size,
+    });
+  }
+  return assets;
 }

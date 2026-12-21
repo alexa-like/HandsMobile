@@ -17,7 +17,9 @@ import {
 } from 'lucide-react';
 import { FormEvent, useEffect, useState } from 'react';
 import {
+  type ApkUpdateProgressEvent,
   AppSettings,
+  type InstalledAppIdentity,
   UpdateCheckResult,
   evaluateGithubReleases,
   formatBytes,
@@ -58,6 +60,13 @@ interface SettingsModalProps {
   onDisconnectProot: () => void;
   updateResult: UpdateCheckResult | null;
   onUpdateResult: (res: UpdateCheckResult | null) => void;
+  installedIdentity: InstalledAppIdentity | null;
+  onInstalledIdentityChange: (id: InstalledAppIdentity) => void;
+  apkUpdateProgress: ApkUpdateProgressEvent | null;
+  startingApkUpdate: boolean;
+  onStartApkUpdate: () => Promise<void>;
+  onCancelApkUpdate: () => Promise<void>;
+  onReopenApkInstaller: () => Promise<void>;
   onClearSavedHistory: () => void;
   onToast: (msg: string) => void;
 }
@@ -77,6 +86,13 @@ export function SettingsModal({
   onDisconnectProot,
   updateResult,
   onUpdateResult,
+  installedIdentity,
+  onInstalledIdentityChange,
+  apkUpdateProgress,
+  startingApkUpdate,
+  onStartApkUpdate,
+  onCancelApkUpdate,
+  onReopenApkInstaller,
   onClearSavedHistory,
   onToast,
 }: SettingsModalProps) {
@@ -90,15 +106,15 @@ export function SettingsModal({
     message: string;
   } | null>(null);
 
-  const [identity, setIdentity] = useState(() => ({
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+
+  const identity: InstalledAppIdentity = installedIdentity ?? {
     version: getAppVersion(),
     build: getAppBuild(),
     commit: '',
-  }));
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateError, setUpdateError] = useState<string | null>(null);
-  const [installingApk, setInstallingApk] = useState(false);
-  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  };
 
   const [linuxInstalling, setLinuxInstalling] = useState(false);
   const [linuxRefreshBusy, setLinuxRefreshBusy] = useState(false);
@@ -130,9 +146,16 @@ export function SettingsModal({
     setTab(initialTab);
     setBackendUrlInput(settings.backendUrl);
     setAutoCheck(settings.autoCheckUpdates);
-    void getInstalledAppIdentity().then(setIdentity);
+    void getInstalledAppIdentity().then(onInstalledIdentityChange);
     void getLocalShellStatus().then(onLocalShellStatusChange);
-  }, [open, initialTab, settings.backendUrl, settings.autoCheckUpdates, onLocalShellStatusChange]);
+  }, [
+    open,
+    initialTab,
+    settings.backendUrl,
+    settings.autoCheckUpdates,
+    onInstalledIdentityChange,
+    onLocalShellStatusChange,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -156,7 +179,7 @@ export function SettingsModal({
   if (!open) return null;
 
   const isNativeApk = Boolean(getNativeApkUpdater());
-  const bakedRepo = settings.githubRepo || getBakedGithubRepo();
+  const bakedRepo = getBakedGithubRepo() || settings.githubRepo;
   const installScriptOrigin = (
     settings.backendUrl || (typeof window !== 'undefined' ? window.location.origin : '')
   ).replace(/\/+$/, '');
@@ -230,7 +253,7 @@ export function SettingsModal({
     const backendCheck = validateBackendUrl(backendUrlInput);
     const base = backendCheck.valid ? backendCheck.normalizedUrl : settings.backendUrl;
     const currentId = await getInstalledAppIdentity();
-    setIdentity(currentId);
+    onInstalledIdentityChange(currentId);
 
     setCheckingUpdate(true);
     try {
@@ -243,69 +266,79 @@ export function SettingsModal({
         params.set('repo', bakedRepo);
       }
 
-      const url = resolveApiUrl(`/api/updates/check?${params.toString()}`, base);
-      const res = await fetch(url);
-      const data = (await res.json().catch(() => ({}))) as UpdateCheckResult & { error?: string };
+      const shouldTryBackend = Boolean(base) || !isNativeApk;
+      let backendErr: unknown = null;
 
-      if (res.ok && data && typeof data.hasUpdate === 'boolean') {
-        onUpdateResult(data);
-        if (data.hasUpdate) {
-          onToast(
-            data.latestBuild > 0
-              ? `New build ready: Build #${data.latestBuild}`
-              : `Update ready: v${data.latestVersion}`
-          );
-        } else if (data.configured === false) {
-          onToast('Build updater activates automatically in GitHub Actions APKs');
-        } else {
-          onToast(
-            currentId.build > 0
-              ? `Up to date (Build #${currentId.build})`
-              : `Up to date (v${currentId.version})`
-          );
-        }
-        return;
-      }
-
-      throw new Error(data.error || `HTTP ${res.status}`);
-    } catch (backendErr) {
-      // Direct fallback for installed APKs when baked repo exists even if backend URL isn't set yet
-      if (bakedRepo) {
+      if (shouldTryBackend) {
         try {
-          const ghRes = await fetch(
-            `https://api.github.com/repos/${bakedRepo}/releases?per_page=10`,
-            { headers: { Accept: 'application/vnd.github+json' } }
-          );
-          if (ghRes.ok) {
-            const releases = (await ghRes.json()) as GithubReleaseRecord[];
-            const evaluated = evaluateGithubReleases({
-              repo: bakedRepo,
-              releases: Array.isArray(releases) ? releases : [],
-              currentVersion: currentId.version,
-              currentBuild: currentId.build,
-              currentCommit: currentId.commit,
-            });
-            onUpdateResult(evaluated);
-            if (evaluated.hasUpdate) {
+          const url = resolveApiUrl(`/api/updates/check?${params.toString()}`, base);
+          const res = await fetch(url);
+          const isJson = res.headers.get('content-type')?.includes('application/json');
+          const data = isJson
+            ? ((await res.json().catch(() => ({}))) as UpdateCheckResult & { error?: string })
+            : ({} as UpdateCheckResult & { error?: string });
+
+          if (res.ok && isJson && data && typeof data.hasUpdate === 'boolean') {
+            onUpdateResult(data);
+            if (data.hasUpdate) {
               onToast(
-                evaluated.latestBuild > 0
-                  ? `New build ready: Build #${evaluated.latestBuild}`
-                  : `Update ready: v${evaluated.latestVersion}`
+                data.latestBuild > 0
+                  ? `New build ready: Build #${data.latestBuild}`
+                  : `Update ready: v${data.latestVersion}`
               );
+            } else if (data.configured === false) {
+              onToast('Build updater activates automatically in GitHub Actions APKs');
             } else {
-              onToast('Already on the latest build');
+              onToast(
+                currentId.build > 0
+                  ? `Up to date (Build #${currentId.build})`
+                  : `Up to date (v${currentId.version})`
+              );
             }
             return;
           }
-        } catch {
-          // Fall through to error message below
+          backendErr = new Error(data.error || `HTTP ${res.status}`);
+        } catch (err) {
+          backendErr = err;
         }
       }
 
+      if (bakedRepo) {
+        const ghRes = await fetch(
+          `https://api.github.com/repos/${bakedRepo}/releases?per_page=10`,
+          { headers: { Accept: 'application/vnd.github+json' } }
+        );
+        if (ghRes.ok) {
+          const releases = (await ghRes.json()) as GithubReleaseRecord[];
+          const evaluated = evaluateGithubReleases({
+            repo: bakedRepo,
+            releases: Array.isArray(releases) ? releases : [],
+            currentVersion: currentId.version,
+            currentBuild: currentId.build,
+            currentCommit: currentId.commit,
+          });
+          onUpdateResult(evaluated);
+          if (evaluated.hasUpdate) {
+            onToast(
+              evaluated.latestBuild > 0
+                ? `New build ready: Build #${evaluated.latestBuild}`
+                : `Update ready: v${evaluated.latestVersion}`
+            );
+          } else {
+            onToast('Already on the latest build');
+          }
+          return;
+        }
+        throw new Error(`GitHub Releases returned HTTP ${ghRes.status}.`);
+      }
+
+      if (backendErr instanceof Error) {
+        throw backendErr;
+      }
+      throw new Error('Could not check for new APK builds right now.');
+    } catch (err) {
       setUpdateError(
-        backendErr instanceof Error
-          ? backendErr.message
-          : 'Could not check for new APK builds right now.'
+        err instanceof Error ? err.message : 'Could not check for new APK builds right now.'
       );
     } finally {
       setCheckingUpdate(false);
@@ -313,42 +346,8 @@ export function SettingsModal({
   }
 
   async function handleDownloadApk() {
-    const asset = updateResult?.apkAsset;
-    if (!asset) return;
-
-    const nativeUpdater = getNativeApkUpdater();
-    if (nativeUpdater) {
-      setInstallingApk(true);
-      setUpdateError(null);
-      try {
-        const result = await nativeUpdater.downloadAndInstall({
-          url: asset.downloadUrl,
-          fileName: asset.name,
-        });
-        if (result.needsPermission) {
-          setUpdateError(
-            result.message ||
-              'Allow "Install unknown apps" for HandsMobile in Android Settings, then tap Download & Install again.'
-          );
-        } else {
-          onToast(result.message || 'Downloading APK update — confirm the Android installer prompt.');
-        }
-      } catch (err) {
-        setUpdateError(err instanceof Error ? err.message : 'Native APK updater failed.');
-      } finally {
-        setInstallingApk(false);
-      }
-      return;
-    }
-
-    const link = document.createElement('a');
-    link.href = asset.downloadUrl;
-    link.download = asset.name;
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    onToast(`Downloading ${asset.name}`);
+    setUpdateError(null);
+    await onStartApkUpdate();
   }
 
   async function handleConnectProot(e: FormEvent) {
@@ -593,9 +592,9 @@ export function SettingsModal({
                     HandsMobile v{identity.version}
                     {identity.build > 0 ? ` · Build #${identity.build}` : ''}
                   </p>
-                  <p className="text-[11px] text-[#64748B] mt-0.5">
+                  <p className="text-[11px] text-[#64748B] mt-0.5 truncate">
                     {isNativeApk
-                      ? 'Installed Android APK — checks every new build automatically'
+                      ? `${identity.packageId || 'ai.handsmb'}${identity.signingSha256 ? ` · Key ${identity.signingSha256.slice(0, 8).toUpperCase()}` : ''}`
                       : 'Preview mode — APK builds install updates directly on Android'}
                   </p>
                 </div>
@@ -676,22 +675,115 @@ export function SettingsModal({
                     </pre>
                   )}
 
-                  {updateResult.hasUpdate && updateResult.apkAsset && (
-                    <button
-                      type="button"
-                      onClick={() => void handleDownloadApk()}
-                      disabled={installingApk}
-                      className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer disabled:opacity-60"
+                  {apkUpdateProgress && (
+                    <div
+                      role="status"
+                      className={`p-3 rounded-lg border space-y-2 ${
+                        apkUpdateProgress.stage === 'error'
+                          ? 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
+                          : apkUpdateProgress.stage === 'ready' || apkUpdateProgress.stage === 'installing'
+                            ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
+                            : 'bg-white border-[#BFDBFE] text-[#1E40AF]'
+                      }`}
                     >
-                      <Download className="w-4 h-4" aria-hidden="true" />
-                      <span>
-                        {installingApk
-                          ? 'Preparing installer...'
-                          : isNativeApk
-                            ? `Download & Install APK (${formatBytes(updateResult.apkAsset.size)})`
-                            : `Download APK (${formatBytes(updateResult.apkAsset.size)})`}
-                      </span>
-                    </button>
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold">{apkUpdateProgress.message}</span>
+                        {(apkUpdateProgress.stage === 'downloading' ||
+                          apkUpdateProgress.stage === 'verifying' ||
+                          apkUpdateProgress.stage === 'ready' ||
+                          apkUpdateProgress.stage === 'installing') && (
+                          <span className="font-mono text-[11px] font-semibold tabular-nums shrink-0">
+                            {apkUpdateProgress.progress}%
+                          </span>
+                        )}
+                      </div>
+
+                      {(apkUpdateProgress.stage === 'downloading' ||
+                        apkUpdateProgress.stage === 'verifying' ||
+                        apkUpdateProgress.stage === 'ready' ||
+                        apkUpdateProgress.stage === 'installing') && (
+                        <>
+                          <div className="w-full h-2 rounded-full bg-[#E2E6EC] overflow-hidden">
+                            <div
+                              className={`h-full transition-all duration-150 ${
+                                apkUpdateProgress.stage === 'ready' || apkUpdateProgress.stage === 'installing'
+                                  ? 'bg-[#15803D]'
+                                  : 'bg-[#1D4ED8]'
+                              }`}
+                              style={{ width: `${Math.max(4, Math.min(100, apkUpdateProgress.progress))}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] font-mono opacity-85">
+                            <span>
+                              {apkUpdateProgress.totalBytes > 0
+                                ? `${formatBytes(apkUpdateProgress.downloadedBytes)} / ${formatBytes(apkUpdateProgress.totalBytes)}`
+                                : formatBytes(apkUpdateProgress.downloadedBytes)}
+                            </span>
+                            {apkUpdateProgress.speedBytesPerSec > 0 && apkUpdateProgress.stage === 'downloading' && (
+                              <span>{formatBytes(apkUpdateProgress.speedBytesPerSec)}/s</span>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {updateResult.hasUpdate && updateResult.apkAsset && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {apkUpdateProgress?.stage === 'downloading' ? (
+                        <button
+                          type="button"
+                          onClick={() => void onCancelApkUpdate()}
+                          className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 text-xs font-semibold text-[#B91C1C] bg-white hover:bg-[#FEF2F2] border border-[#FECACA] rounded-lg cursor-pointer"
+                        >
+                          <X className="w-4 h-4" aria-hidden="true" />
+                          <span>Cancel download</span>
+                        </button>
+                      ) : (apkUpdateProgress?.stage === 'ready' ||
+                          apkUpdateProgress?.stage === 'installing' ||
+                          identity.hasReadyInstaller) && isNativeApk ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void onReopenApkInstaller()}
+                            className="flex-1 min-w-[160px] inline-flex items-center justify-center gap-2 h-10 px-4 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                            <span>Install Downloaded APK</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadApk()}
+                            disabled={startingApkUpdate}
+                            className="h-10 px-3 text-xs font-medium text-[#334155] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer disabled:opacity-60"
+                          >
+                            Redownload
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadApk()}
+                          disabled={startingApkUpdate || apkUpdateProgress?.stage === 'verifying'}
+                          className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer disabled:opacity-60"
+                        >
+                          {startingApkUpdate || apkUpdateProgress?.stage === 'verifying' ? (
+                            <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Download className="w-4 h-4" aria-hidden="true" />
+                          )}
+                          <span>
+                            {apkUpdateProgress?.stage === 'verifying'
+                              ? 'Verifying APK...'
+                              : startingApkUpdate
+                                ? 'Starting download...'
+                                : isNativeApk
+                                  ? `Download & Install APK (${formatBytes(updateResult.apkAsset.size)})`
+                                  : `Download APK (${formatBytes(updateResult.apkAsset.size)})`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   )}
 
                   {updateResult.hasUpdate && !updateResult.apkAsset && (
