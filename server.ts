@@ -163,9 +163,13 @@ async function createServer() {
   });
 
   // Serve single-file self-contained Ubuntu PRoot installer (no ZIP needed)
-  app.get('/api/proot/install.sh', (_req, res) => {
+  app.get('/api/proot/install.sh', (req, res) => {
+    const asAttachment = req.query.download === '1';
     res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
-    res.setHeader('Content-Disposition', 'inline; filename="install-handsmobile-proot.sh"');
+    res.setHeader(
+      'Content-Disposition',
+      `${asAttachment ? 'attachment' : 'inline'}; filename="install-handsmobile-proot.sh"`
+    );
     res.setHeader('Cache-Control', 'no-store');
     res.send(buildSingleFileProotInstaller());
   });
@@ -572,8 +576,8 @@ async function createServer() {
     };
 
     const controller = new AbortController();
-    req.on('close', () => {
-      if (!res.writableEnded) {
+    res.on('close', () => {
+      if (!res.writableFinished) {
         controller.abort();
       }
     });

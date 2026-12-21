@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Loader2,
   RefreshCw,
   Settings,
   Smartphone,
@@ -25,7 +26,7 @@ import {
   validateBackendUrl,
   validateProotBridgeUrl,
 } from '../lib/appConfig';
-import { downloadProotInstallerScript } from '../lib/prootBridgeKit';
+import { buildSingleFileProotInstaller } from '../lib/prootBridgeKit';
 import { ProotConnection, probeProotBridge } from '../lib/prootClient';
 
 export type SettingsTab = 'updates' | 'proot' | 'apk';
@@ -79,6 +80,14 @@ export function SettingsModal({
   const [testingProot, setTestingProot] = useState(false);
   const [prootError, setProotError] = useState<string | null>(null);
   const [copiedInstallCmd, setCopiedInstallCmd] = useState(false);
+  const [copiedFullScript, setCopiedFullScript] = useState(false);
+  const [showScriptPreview, setShowScriptPreview] = useState(false);
+  const [prootDownload, setProotDownload] = useState<{
+    status: 'idle' | 'downloading' | 'done' | 'error';
+    progress: number;
+    bytes: number;
+    message?: string;
+  }>({ status: 'idle', progress: 0, bytes: 0 });
 
   if (!open) return null;
 
@@ -87,6 +96,7 @@ export function SettingsModal({
   const installScriptOrigin = (
     settings.backendUrl || (typeof window !== 'undefined' ? window.location.origin : '')
   ).replace(/\/+$/, '');
+  const installScriptUrl = resolveApiUrl('/api/proot/install.sh?download=1', settings.backendUrl);
   const oneLineInstallCmd = `curl -fsSL ${installScriptOrigin}/api/proot/install.sh | bash`;
 
   function handleSaveGeneral(e: FormEvent) {
@@ -238,12 +248,95 @@ export function SettingsModal({
     }
   }
 
-  function handleDownloadProotScript() {
+  async function handleDownloadProotScript() {
+    setProotError(null);
+    setProotDownload({ status: 'downloading', progress: 15, bytes: 0, message: 'Preparing installer...' });
+
     try {
-      downloadProotInstallerScript();
-      onToast('Downloaded install-handsmobile-proot.sh');
+      const res = await fetch(installScriptUrl);
+      if (!res.ok) {
+        throw new Error(`Server returned HTTP ${res.status}`);
+      }
+
+      const contentLength = Number(res.headers.get('content-length') || 0);
+      let scriptText = '';
+
+      if (res.body) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.byteLength;
+            const pct = contentLength > 0 ? Math.min(99, Math.round((received / contentLength) * 100)) : 75;
+            setProotDownload({
+              status: 'downloading',
+              progress: pct,
+              bytes: received,
+              message: `Downloading install-handsmobile-proot.sh (${formatBytes(received)})...`,
+            });
+          }
+        }
+
+        const merged = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        scriptText = new TextDecoder().decode(merged);
+      } else {
+        scriptText = await res.text();
+      }
+
+      const finalBytes = new Blob([scriptText]).size;
+      const blob = new Blob([scriptText], { type: 'text/x-shellscript;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = 'install-handsmobile-proot.sh';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+
+      setProotDownload({
+        status: 'done',
+        progress: 100,
+        bytes: finalBytes,
+        message: `Downloaded install-handsmobile-proot.sh (${formatBytes(finalBytes)})`,
+      });
+      onToast(`Downloaded install-handsmobile-proot.sh (${formatBytes(finalBytes)})`);
     } catch {
-      setProotError('Could not download the installer script.');
+      // Offline/local fallback using bundled script generator
+      try {
+        const script = buildSingleFileProotInstaller();
+        const blob = new Blob([script], { type: 'text/x-shellscript;charset=utf-8' });
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = 'install-handsmobile-proot.sh';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+
+        setProotDownload({
+          status: 'done',
+          progress: 100,
+          bytes: blob.size,
+          message: `Downloaded install-handsmobile-proot.sh (${formatBytes(blob.size)})`,
+        });
+        onToast(`Downloaded install-handsmobile-proot.sh (${formatBytes(blob.size)})`);
+      } catch (fallbackErr) {
+        const msg = fallbackErr instanceof Error ? fallbackErr.message : 'Download failed.';
+        setProotDownload({ status: 'error', progress: 0, bytes: 0, message: msg });
+        setProotError(msg);
+      }
     }
   }
 
@@ -254,7 +347,19 @@ export function SettingsModal({
       onToast('Copied one-line Termux command');
       setTimeout(() => setCopiedInstallCmd(false), 2000);
     } catch {
-      setProotError('Could not copy automatically — select the command text above and copy it.');
+      setProotError('Clipboard access was blocked — tap "View script" or select the command manually.');
+    }
+  }
+
+  async function handleCopyFullScript() {
+    try {
+      await navigator.clipboard.writeText(buildSingleFileProotInstaller());
+      setCopiedFullScript(true);
+      onToast('Copied full PRoot installer script');
+      setTimeout(() => setCopiedFullScript(false), 2000);
+    } catch {
+      setShowScriptPreview(true);
+      setProotError('Clipboard blocked — copy the script from the box below.');
     }
   }
 
@@ -581,19 +686,120 @@ export function SettingsModal({
                   </button>
                 </div>
 
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-0.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <p className="text-[11px] text-[#475569]">
-                    Or download the single script and run <span className="font-mono">bash install-handsmobile-proot.sh</span>:
+                    Or download the single script directly:
                   </p>
-                  <button
-                    type="button"
-                    onClick={handleDownloadProotScript}
-                    className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium text-[#0F172A] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer shrink-0 whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Download .sh script</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadProotScript()}
+                      disabled={prootDownload.status === 'downloading'}
+                      className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-60"
+                    >
+                      {prootDownload.status === 'downloading' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {prootDownload.status === 'downloading'
+                          ? `Downloading ${prootDownload.progress}%`
+                          : prootDownload.status === 'done'
+                            ? 'Download again'
+                            : 'Download .sh script'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyFullScript()}
+                      className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#0F172A] bg-white hover:bg-[#F0F2F6] border border-[#CBD2DC] rounded-lg cursor-pointer shrink-0 whitespace-nowrap"
+                    >
+                      {copiedFullScript ? (
+                        <Check className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>{copiedFullScript ? 'Script copied' : 'Copy script'}</span>
+                    </button>
+                  </div>
                 </div>
+
+                {prootDownload.status !== 'idle' && (
+                  <div
+                    role="status"
+                    className={`p-3 rounded-lg border space-y-2 ${
+                      prootDownload.status === 'error'
+                        ? 'bg-[#FEF2F2] border-[#FECACA]'
+                        : prootDownload.status === 'done'
+                          ? 'bg-[#F0FDF4] border-[#BBF7D0]'
+                          : 'bg-[#EFF6FF] border-[#BFDBFE]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span
+                        className={`font-semibold ${
+                          prootDownload.status === 'error'
+                            ? 'text-[#B91C1C]'
+                            : prootDownload.status === 'done'
+                              ? 'text-[#166534]'
+                              : 'text-[#1E40AF]'
+                        }`}
+                      >
+                        {prootDownload.message}
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold tabular-nums">
+                        {prootDownload.progress}%
+                      </span>
+                    </div>
+
+                    <div className="w-full h-2 rounded-full bg-white/80 border border-[#CBD2DC] overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-200 ${
+                          prootDownload.status === 'error'
+                            ? 'bg-[#B91C1C]'
+                            : prootDownload.status === 'done'
+                              ? 'bg-[#15803D]'
+                              : 'bg-[#1D4ED8]'
+                        }`}
+                        style={{ width: `${prootDownload.progress}%` }}
+                      />
+                    </div>
+
+                    {prootDownload.status === 'done' && (
+                      <div className="space-y-1.5 text-[11px] text-[#166534]">
+                        <p>
+                          Next: open <strong>Termux</strong> and run:
+                        </p>
+                        <pre className="px-2.5 py-1.5 rounded bg-[#0F172A] text-[#F1F5F9] font-mono text-[11px] overflow-x-auto">
+                          termux-setup-storage && bash ~/storage/downloads/install-handsmobile-proot.sh
+                        </pre>
+                        <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                          <a
+                            href={installScriptUrl}
+                            download="install-handsmobile-proot.sh"
+                            className="font-medium text-[#1D4ED8] hover:underline"
+                          >
+                            Direct browser download link
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => setShowScriptPreview((prev) => !prev)}
+                            className="font-medium text-[#334155] hover:underline cursor-pointer"
+                          >
+                            {showScriptPreview ? 'Hide script' : 'View script'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {showScriptPreview && (
+                  <pre className="max-h-40 overflow-auto p-2.5 rounded-lg bg-[#0F172A] text-[#E2E8F0] font-mono text-[10px] leading-relaxed">
+                    {buildSingleFileProotInstaller()}
+                  </pre>
+                )}
               </div>
 
               <form onSubmit={handleConnectProot} className="space-y-4">

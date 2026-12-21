@@ -358,7 +358,7 @@ export default function App() {
         return;
       }
 
-      const res = await fetch('/api/projects');
+      const res = await fetch(resolveApiUrl('/api/projects', appSettings.backendUrl));
       if (!res.ok) return;
       const data = (await res.json()) as { projects: ProjectSummary[] };
       const list = data.projects ?? [];
@@ -369,7 +369,7 @@ export default function App() {
         await loadFiles(firstId);
       }
     },
-    [openHands, loadOpenHandsEvents, loadFiles, showToast]
+    [openHands, appSettings.backendUrl, loadOpenHandsEvents, loadFiles, showToast]
   );
 
   useEffect(() => {
@@ -1021,9 +1021,29 @@ export default function App() {
     }
 
     // Built-in zero-setup workspace flow
-    if (!activeProjectId) return;
-    const projectId = activeProjectId;
-    const priorMessages = messagesByProject[projectId] ?? [];
+    let projectId = activeProjectId;
+    if (!projectId) {
+      try {
+        const initRes = await fetch(resolveApiUrl('/api/projects', appSettings.backendUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Mobile Workspace' }),
+        });
+        if (initRes.ok) {
+          const initData = (await initRes.json()) as { project?: ProjectSummary };
+          if (initData.project) {
+            projectId = initData.project.id;
+            setProjects((prev) => [initData.project!, ...prev]);
+            setActiveProjectId(projectId);
+          }
+        }
+      } catch {
+        // Handled cleanly below
+      }
+    }
+
+    const messageProjectKey = projectId || 'default';
+    const priorMessages = messagesByProject[messageProjectKey] ?? [];
 
     const userMsg: ChatMessage = {
       id: makeId(),
@@ -1034,8 +1054,29 @@ export default function App() {
 
     setMessagesByProject((prev) => ({
       ...prev,
-      [projectId]: [...(prev[projectId] ?? []), userMsg],
+      [messageProjectKey]: [...(prev[messageProjectKey] ?? []), userMsg],
     }));
+
+    if (!projectId) {
+      const offlineMsg =
+        'Could not reach the AI workspace server. If you are running the standalone Android APK, open Settings → APK Build to set your Backend Server URL, or connect Ubuntu PRoot in Settings → PRoot.';
+      setMessagesByProject((prev) => ({
+        ...prev,
+        [messageProjectKey]: [
+          ...(prev[messageProjectKey] ?? []),
+          {
+            id: makeId(),
+            role: 'assistant',
+            content: offlineMsg,
+            timestamp: nowLabel(),
+            error: true,
+          },
+        ],
+      }));
+      showToast('Workspace server unreachable.');
+      return;
+    }
+
     setAgentRunning(true);
     setLiveSteps([]);
 
@@ -1050,7 +1091,7 @@ export default function App() {
     agentAbortRef.current = controller;
 
     try {
-      const response = await fetch('/api/agent/run', {
+      const response = await fetch(resolveApiUrl('/api/agent/run', appSettings.backendUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
