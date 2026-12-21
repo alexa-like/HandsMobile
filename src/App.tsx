@@ -1,0 +1,1583 @@
+import JSZip from 'jszip';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { AgentChatPane } from './components/AgentChatPane';
+import { AgentHeader } from './components/AgentHeader';
+import { FileSidebar } from './components/FileSidebar';
+import { OpenHandsConnection, OpenHandsModal } from './components/OpenHandsModal';
+import { SettingsModal } from './components/SettingsModal';
+import { WorkspacePane } from './components/WorkspacePane';
+import {
+  AppSettings,
+  UpdateCheckResult,
+  getAppVersion,
+  loadAppSettings,
+  resolveApiUrl,
+  saveAppSettings,
+} from './lib/appConfig';
+import {
+  ProotConnection,
+  prootDeleteFile,
+  prootExec,
+  prootListFiles,
+  prootReadFile,
+  prootWriteFile,
+  runProotAgentTurn,
+} from './lib/prootClient';
+import type {
+  NormalizedOpenHandsConversation,
+  NormalizedOpenHandsEvent,
+} from './lib/openhandsProxy';
+import {
+  AgentToolStep,
+  ChatMessage,
+  MobilePane,
+  PreviewErrorEvent,
+  ProjectSummary,
+  TerminalEntry,
+  WebSource,
+  WorkspaceFileEntry,
+  WorkspaceTab,
+} from './types/agent';
+
+const CHAT_STORAGE_KEY = 'handsmobile:chat-history:v1';
+const TERMINAL_STORAGE_KEY = 'handsmobile:terminal-history:v1';
+
+function loadStoredRecord<T>(key: string): Record<string, T[]> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, T[]>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStoredRecord<T>(key: string, record: Record<string, T[]>, maxPerProject = 50): void {
+  try {
+    const trimmed: Record<string, T[]> = {};
+    for (const [k, list] of Object.entries(record)) {
+      trimmed[k] = list.slice(-maxPerProject);
+    }
+    window.localStorage.setItem(key, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota or restricted mode errors
+  }
+}
+
+function isRasterImageFile(filePath: string): boolean {
+  return /\.(png|jpe?g|gif|webp|ico|bmp)$/i.test(filePath);
+}
+
+function nowLabel(): string {
+  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function makeId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function mapOpenHandsEventsToChatAndTerminal(events: NormalizedOpenHandsEvent[]): {
+  messages: ChatMessage[];
+  terminal: TerminalEntry[];
+} {
+  const messages: ChatMessage[] = [];
+  const terminal: TerminalEntry[] = [];
+  let pendingTools: AgentToolStep[] = [];
+
+  for (const evt of events) {
+    const time = evt.timestamp
+      ? new Date(evt.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : nowLabel();
+
+    if (evt.command || evt.stdout) {
+      terminal.push({
+        id: evt.id,
+        command: evt.command ?? evt.kind,
+        stdout: evt.stdout ?? '',
+        stderr: evt.stderr ?? '',
+        exitCode: evt.exitCode ?? 0,
+        timestamp: time,
+        source: 'agent',
+      });
+    }
+
+    if (evt.source === 'user') {
+      if (pendingTools.length > 0) {
+        messages.push({
+          id: `${evt.id}-tools`,
+          role: 'assistant',
+          content: 'Completed actions.',
+          toolSteps: pendingTools,
+          timestamp: time,
+        });
+        pendingTools = [];
+      }
+      messages.push({
+        id: evt.id,
+        role: 'user',
+        content: evt.message,
+        timestamp: time,
+      });
+    } else if (evt.source === 'tool') {
+      pendingTools.push({
+        id: evt.id,
+        name: evt.kind,
+        args: {
+          ...(evt.path ? { path: evt.path } : {}),
+          ...(evt.command ? { command: evt.command } : {}),
+        },
+        result: evt.stdout ?? evt.message,
+        status: evt.exitCode && evt.exitCode !== 0 ? 'error' : 'done',
+      });
+    } else if (evt.source === 'agent') {
+      messages.push({
+        id: evt.id,
+        role: 'assistant',
+        content: evt.message,
+        toolSteps: pendingTools.length > 0 ? pendingTools : undefined,
+        timestamp: time,
+      });
+      pendingTools = [];
+    }
+  }
+
+  if (pendingTools.length > 0) {
+    messages.push({
+      id: 'pending-openhands-tools',
+      role: 'assistant',
+      content: 'OpenHands executed the steps above.',
+      toolSteps: pendingTools,
+      timestamp: nowLabel(),
+    });
+  }
+
+  return { messages, terminal };
+}
+
+export default function App() {
+  const [openHands, setOpenHands] = useState<OpenHandsConnection | null>(null);
+  const [showOpenHandsModal, setShowOpenHandsModal] = useState(false);
+
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => loadAppSettings());
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [prootConnection, setProotConnection] = useState<ProotConnection | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState('');
+  const [files, setFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [editorContent, setEditorContent] = useState('');
+  const [savedContent, setSavedContent] = useState('');
+  const [savingFile, setSavingFile] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('preview');
+  const [mobilePane, setMobilePane] = useState<MobilePane>('chat');
+  const [previewVersion, setPreviewVersion] = useState(1);
+
+  const [messagesByProject, setMessagesByProject] = useState<Record<string, ChatMessage[]>>(() =>
+    loadStoredRecord<ChatMessage>(CHAT_STORAGE_KEY)
+  );
+  const [terminalByProject, setTerminalByProject] = useState<Record<string, TerminalEntry[]>>(() =>
+    loadStoredRecord<TerminalEntry>(TERMINAL_STORAGE_KEY)
+  );
+  const [agentRunning, setAgentRunning] = useState(false);
+  const [liveSteps, setLiveSteps] = useState<AgentToolStep[]>([]);
+  const [runningCommand, setRunningCommand] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+
+  const [previewErrors, setPreviewErrors] = useState<PreviewErrorEvent[]>([]);
+  const [snapshotIdsByProject, setSnapshotIdsByProject] = useState<Record<string, string[]>>({});
+  const [undoingSnapshotId, setUndoingSnapshotId] = useState<string | null>(null);
+  const agentAbortRef = useRef<AbortController | null>(null);
+
+  const [showNewProjectModal, setShowNewProjectModal] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [showRenameModal, setShowRenameModal] = useState(false);
+  const [renameValue, setRenameValue] = useState('');
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  const loadFiles = useCallback(
+    async (projectId: string) => {
+      if (prootConnection) {
+        try {
+          const list = await prootListFiles(prootConnection);
+          setFiles(list);
+        } catch {
+          showToast('Unable to list files from Ubuntu PRoot.');
+        }
+        return;
+      }
+      if (!projectId) return;
+      if (openHands) {
+        const res = await fetch(resolveApiUrl('/api/openhands/conversations/files', appSettings.backendUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...openHands, conversationId: projectId }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { files: WorkspaceFileEntry[] };
+        setFiles(data.files ?? []);
+        return;
+      }
+      const res = await fetch(
+        resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/files`, appSettings.backendUrl)
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as { files: WorkspaceFileEntry[] };
+      setFiles(data.files ?? []);
+    },
+    [openHands, prootConnection, appSettings.backendUrl, showToast]
+  );
+
+  const loadFileContent = useCallback(
+    async (projectId: string, filePath: string) => {
+      if (prootConnection) {
+        try {
+          const data = await prootReadFile(prootConnection, filePath);
+          setSelectedPath(data.path);
+          setEditorContent(data.content);
+          setSavedContent(data.content);
+        } catch {
+          showToast('Unable to read file from Ubuntu PRoot.');
+        }
+        return;
+      }
+      if (openHands) {
+        const res = await fetch(resolveApiUrl('/api/openhands/conversations/file', appSettings.backendUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...openHands, conversationId: projectId, path: filePath }),
+        });
+        if (!res.ok) {
+          showToast('Unable to read file from OpenHands.');
+          return;
+        }
+        const data = (await res.json()) as { path: string; content: string };
+        setSelectedPath(data.path);
+        setEditorContent(data.content);
+        setSavedContent(data.content);
+        return;
+      }
+      if (isRasterImageFile(filePath)) {
+        setSelectedPath(filePath);
+        setEditorContent('');
+        setSavedContent('');
+        return;
+      }
+      const res = await fetch(
+        resolveApiUrl(
+          `/api/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(filePath)}`,
+          appSettings.backendUrl
+        )
+      );
+      if (!res.ok) {
+        setSelectedPath(null);
+        setEditorContent('');
+        setSavedContent('');
+        return;
+      }
+      const data = (await res.json()) as { path: string; content: string };
+      setSelectedPath(data.path);
+      setEditorContent(data.content);
+      setSavedContent(data.content);
+    },
+    [openHands, prootConnection, appSettings.backendUrl, showToast]
+  );
+
+  const loadSnapshots = useCallback(
+    async (projectId: string) => {
+      if (!projectId || openHands) return;
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/snapshots`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { snapshots?: Array<{ id: string }> };
+      setSnapshotIdsByProject((prev) => ({
+        ...prev,
+        [projectId]: (data.snapshots ?? []).map((s) => s.id),
+      }));
+    },
+    [openHands]
+  );
+
+  const loadOpenHandsEvents = useCallback(
+    async (conn: OpenHandsConnection, conversationId: string) => {
+      const res = await fetch('/api/openhands/conversations/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...conn, conversationId }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { events: NormalizedOpenHandsEvent[] };
+      const mapped = mapOpenHandsEventsToChatAndTerminal(data.events ?? []);
+      setMessagesByProject((prev) => ({ ...prev, [conversationId]: mapped.messages }));
+      setTerminalByProject((prev) => ({ ...prev, [conversationId]: mapped.terminal }));
+    },
+    []
+  );
+
+  const loadProjects = useCallback(
+    async (connOverride?: OpenHandsConnection | null) => {
+      const activeConn = connOverride !== undefined ? connOverride : openHands;
+      if (activeConn) {
+        const res = await fetch('/api/openhands/conversations/list', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(activeConn),
+        });
+        if (!res.ok) {
+          showToast('Could not list OpenHands sessions.');
+          return;
+        }
+        const data = (await res.json()) as { conversations: NormalizedOpenHandsConversation[] };
+        const mapped: ProjectSummary[] = (data.conversations ?? []).map((c) => ({
+          id: c.id,
+          name: c.title,
+          createdAt: c.updatedAt,
+          updatedAt: c.updatedAt,
+          fileCount: 0,
+        }));
+        setProjects(mapped);
+        const firstId = mapped[0]?.id ?? '';
+        setActiveProjectId(firstId);
+        if (firstId) {
+          await loadOpenHandsEvents(activeConn, firstId);
+        }
+        return;
+      }
+
+      const res = await fetch('/api/projects');
+      if (!res.ok) return;
+      const data = (await res.json()) as { projects: ProjectSummary[] };
+      const list = data.projects ?? [];
+      setProjects(list);
+      const firstId = list[0]?.id ?? '';
+      setActiveProjectId(firstId);
+      if (firstId) {
+        await loadFiles(firstId);
+      }
+    },
+    [openHands, loadOpenHandsEvents, loadFiles, showToast]
+  );
+
+  useEffect(() => {
+    void loadProjects(null);
+    // Initial boot load
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Optional silent auto-check for new APK releases on launch
+  useEffect(() => {
+    if (!appSettings.autoCheckUpdates || !appSettings.githubRepo) return;
+    let cancelled = false;
+    const url = resolveApiUrl(
+      `/api/updates/check?repo=${encodeURIComponent(appSettings.githubRepo)}&currentVersion=${encodeURIComponent(getAppVersion())}`,
+      appSettings.backendUrl
+    );
+    fetch(url)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: UpdateCheckResult | null) => {
+        if (!cancelled && data && typeof data.latestVersion === 'string') {
+          setUpdateResult(data);
+          if (data.hasUpdate) {
+            showToast(`New APK update available: v${data.latestVersion}`);
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore offline/network errors during silent background check
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Run only on launch or when repo/autoCheck toggles
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appSettings.autoCheckUpdates, appSettings.githubRepo]);
+
+  // Persist chat & terminal history across browser refreshes (only for local workspace mode)
+  useEffect(() => {
+    if (!openHands) {
+      saveStoredRecord(CHAT_STORAGE_KEY, messagesByProject, 60);
+    }
+  }, [messagesByProject, openHands]);
+
+  useEffect(() => {
+    if (!openHands) {
+      saveStoredRecord(TERMINAL_STORAGE_KEY, terminalByProject, 80);
+    }
+  }, [terminalByProject, openHands]);
+
+  // Listen for runtime error events sent from the sandboxed preview iframe
+  useEffect(() => {
+    function handlePreviewMessage(event: MessageEvent) {
+      if (openHands || !activeProjectId) return;
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || data.type !== 'handsmobile-preview-error') return;
+      if (data.projectId !== activeProjectId) return;
+      const message = typeof data.message === 'string' ? data.message.trim().slice(0, 1200) : '';
+      if (!message) return;
+
+      const entry: PreviewErrorEvent = {
+        id: makeId(),
+        message,
+        source: typeof data.source === 'string' ? data.source.slice(0, 300) : undefined,
+        line: typeof data.line === 'number' && data.line > 0 ? data.line : undefined,
+        column: typeof data.column === 'number' && data.column > 0 ? data.column : undefined,
+        timestamp: nowLabel(),
+      };
+
+      setPreviewErrors((prev) => {
+        if (prev.some((e) => e.message === entry.message && e.line === entry.line)) {
+          return prev;
+        }
+        return [...prev.slice(-19), entry];
+      });
+    }
+
+    window.addEventListener('message', handlePreviewMessage);
+    return () => window.removeEventListener('message', handlePreviewMessage);
+  }, [activeProjectId, openHands]);
+
+  useEffect(() => {
+    setPreviewErrors([]);
+  }, [previewVersion, activeProjectId]);
+
+  useEffect(() => {
+    if (!activeProjectId) {
+      setFiles([]);
+      setSelectedPath(null);
+      setEditorContent('');
+      setSavedContent('');
+      return;
+    }
+    setSelectedPath(null);
+    setEditorContent('');
+    setSavedContent('');
+    void loadFiles(activeProjectId);
+    if (openHands) {
+      void loadOpenHandsEvents(openHands, activeProjectId);
+    } else {
+      void loadSnapshots(activeProjectId);
+      setPreviewVersion((v) => v + 1);
+    }
+  }, [activeProjectId, openHands, loadFiles, loadOpenHandsEvents, loadSnapshots]);
+
+  // Poll active OpenHands session events while connected
+  useEffect(() => {
+    if (!openHands || !activeProjectId) return;
+    const timer = setInterval(() => {
+      void loadOpenHandsEvents(openHands, activeProjectId);
+      void loadFiles(activeProjectId);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [openHands, activeProjectId, loadOpenHandsEvents, loadFiles]);
+
+  async function handleSelectFile(filePath: string) {
+    if (!activeProjectId) return;
+    await loadFileContent(activeProjectId, filePath);
+    setWorkspaceTab('code');
+    setMobilePane('workspace');
+  }
+
+  async function handleCreateFile(filePath: string) {
+    if (prootConnection) {
+      const written = await prootWriteFile(prootConnection, filePath, '');
+      await loadFiles(activeProjectId);
+      await loadFileContent(activeProjectId, written.path);
+      setWorkspaceTab('code');
+      return;
+    }
+    if (openHands) {
+      showToast('Ask the OpenHands agent to create files in its container.');
+      return;
+    }
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/file`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: filePath, content: '' }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to create file.');
+    }
+    await loadFiles(activeProjectId);
+    await loadFileContent(activeProjectId, data.path);
+    setWorkspaceTab('code');
+    setPreviewVersion((v) => v + 1);
+  }
+
+  async function handleSaveFile() {
+    if (prootConnection && selectedPath) {
+      setSavingFile(true);
+      try {
+        await prootWriteFile(prootConnection, selectedPath, editorContent);
+        setSavedContent(editorContent);
+        setSavedNotice(true);
+        setTimeout(() => setSavedNotice(false), 1800);
+        await loadFiles(activeProjectId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to save file.');
+      } finally {
+        setSavingFile(false);
+      }
+      return;
+    }
+    if (openHands) {
+      showToast('File edits in OpenHands mode are performed via the agent prompt.');
+      return;
+    }
+    if (!activeProjectId || !selectedPath) return;
+    setSavingFile(true);
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/file`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: selectedPath, content: editorContent }),
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        showToast(data.error || 'Failed to save file.');
+        return;
+      }
+      setSavedContent(editorContent);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 1800);
+      await loadFiles(activeProjectId);
+      setPreviewVersion((v) => v + 1);
+    } finally {
+      setSavingFile(false);
+    }
+  }
+
+  async function handleDeleteFile(filePath: string) {
+    if (prootConnection) {
+      try {
+        await prootDeleteFile(prootConnection, filePath);
+        if (selectedPath === filePath) {
+          setSelectedPath(null);
+          setEditorContent('');
+          setSavedContent('');
+        }
+        await loadFiles(activeProjectId);
+        showToast(`Deleted ${filePath}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to delete file.');
+      }
+      return;
+    }
+    if (openHands) {
+      void handleSendPrompt(`Delete the file ${filePath} from the workspace.`);
+      return;
+    }
+    if (!activeProjectId) return;
+    const res = await fetch(
+      `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(filePath)}`,
+      { method: 'DELETE' }
+    );
+    if (!res.ok) {
+      const data = await res.json();
+      showToast(data.error || 'Failed to delete file.');
+      return;
+    }
+    if (selectedPath === filePath) {
+      setSelectedPath(null);
+      setEditorContent('');
+      setSavedContent('');
+    }
+    await loadFiles(activeProjectId);
+    setPreviewVersion((v) => v + 1);
+    showToast(`Deleted ${filePath}`);
+  }
+
+  async function handleUploadFiles(fileList: FileList) {
+    if (openHands) {
+      showToast('File upload is only available in built-in workspace mode.');
+      return;
+    }
+    if (!activeProjectId) return;
+    const selected = Array.from(fileList).slice(0, 20);
+    if (selected.length === 0) return;
+
+    setUploadingFiles(true);
+    try {
+      const payload: Array<{ path: string; contentBase64: string }> = [];
+      for (const file of selected) {
+        if (file.size > 5 * 1024 * 1024) {
+          showToast(`${file.name} exceeds the 5 MB upload limit.`);
+          return;
+        }
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        for (let i = 0; i < bytes.byteLength; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        const isImg = isRasterImageFile(file.name);
+        const safeName = file.name.replace(/[/\\]+/g, '_');
+        payload.push({
+          path: isImg ? `assets/${safeName}` : safeName,
+          contentBase64: btoa(binary),
+        });
+      }
+
+      const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ files: payload }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Upload failed.');
+        return;
+      }
+      await loadFiles(activeProjectId);
+      setPreviewVersion((v) => v + 1);
+      showToast(`Uploaded ${payload.length} file${payload.length === 1 ? '' : 's'}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to upload files.');
+    } finally {
+      setUploadingFiles(false);
+    }
+  }
+
+  async function handleRunCommand(command: string) {
+    if (prootConnection) {
+      const targetKey = activeProjectId || 'proot';
+      setRunningCommand(true);
+      try {
+        const result = await prootExec(prootConnection, command);
+        const entry: TerminalEntry = {
+          id: makeId(),
+          command,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          exitCode: result.exitCode,
+          timestamp: nowLabel(),
+          source: 'user',
+        };
+        setTerminalByProject((prev) => ({
+          ...prev,
+          [targetKey]: [...(prev[targetKey] ?? []), entry],
+        }));
+        await loadFiles(activeProjectId);
+      } finally {
+        setRunningCommand(false);
+      }
+      return;
+    }
+    if (openHands) {
+      void handleSendPrompt(`Run this command in the terminal and share the output: ${command}`);
+      return;
+    }
+    if (!activeProjectId) return;
+    setRunningCommand(true);
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/terminal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command }),
+      });
+      const data = await res.json();
+      const entry: TerminalEntry = {
+        id: makeId(),
+        command,
+        stdout: data.stdout ?? '',
+        stderr: data.stderr ?? (data.error || ''),
+        exitCode: typeof data.exitCode === 'number' ? data.exitCode : res.ok ? 0 : 1,
+        timestamp: nowLabel(),
+        source: 'user',
+      };
+      setTerminalByProject((prev) => ({
+        ...prev,
+        [activeProjectId]: [...(prev[activeProjectId] ?? []), entry],
+      }));
+      await loadFiles(activeProjectId);
+      setPreviewVersion((v) => v + 1);
+    } finally {
+      setRunningCommand(false);
+    }
+  }
+
+  async function handleCreateProject(e: FormEvent) {
+    e.preventDefault();
+    const name = newProjectName.trim() || 'New App';
+
+    if (openHands) {
+      const res = await fetch('/api/openhands/conversations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...openHands, initialMessage: name }),
+      });
+      if (!res.ok) {
+        showToast('Failed to start OpenHands session.');
+        return;
+      }
+      const data = (await res.json()) as { conversation?: NormalizedOpenHandsConversation };
+      if (data.conversation) {
+        const summary: ProjectSummary = {
+          id: data.conversation.id,
+          name: data.conversation.title,
+          createdAt: data.conversation.updatedAt,
+          updatedAt: data.conversation.updatedAt,
+          fileCount: 0,
+        };
+        setProjects((prev) => [summary, ...prev]);
+        setActiveProjectId(summary.id);
+      }
+      setNewProjectName('');
+      setShowNewProjectModal(false);
+      showToast('Started new OpenHands session');
+      return;
+    }
+
+    const res = await fetch('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    if (!res.ok) {
+      showToast('Unable to create project.');
+      return;
+    }
+    const data = (await res.json()) as { project: ProjectSummary };
+    setProjects((prev) => [data.project, ...prev]);
+    setActiveProjectId(data.project.id);
+    setNewProjectName('');
+    setShowNewProjectModal(false);
+    setWorkspaceTab('preview');
+    showToast(`Created ${data.project.name}`);
+  }
+
+  async function handleRenameProject(e: FormEvent) {
+    e.preventDefault();
+    if (!activeProjectId || openHands) return;
+    const trimmed = renameValue.trim();
+    if (!trimmed) return;
+
+    const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: trimmed }),
+    });
+    const data = (await res.json()) as { project?: ProjectSummary; error?: string };
+    if (!res.ok || !data.project) {
+      showToast(data.error || 'Unable to rename project.');
+      return;
+    }
+    setProjects((prev) => prev.map((p) => (p.id === data.project!.id ? data.project! : p)));
+    setShowRenameModal(false);
+    showToast(`Renamed to ${data.project.name}`);
+  }
+
+  async function handleConfirmDeleteProject() {
+    if (!activeProjectId || openHands || projects.length <= 1) return;
+    const deletedId = activeProjectId;
+    const deletedName = projects.find((p) => p.id === deletedId)?.name || 'project';
+    const res = await fetch(`/api/projects/${encodeURIComponent(deletedId)}`, {
+      method: 'DELETE',
+    });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) {
+      showToast(data.error || 'Unable to delete project.');
+      return;
+    }
+    const remaining = projects.filter((p) => p.id !== deletedId);
+    setProjects(remaining);
+    setMessagesByProject((prev) => {
+      const next = { ...prev };
+      delete next[deletedId];
+      return next;
+    });
+    setTerminalByProject((prev) => {
+      const next = { ...prev };
+      delete next[deletedId];
+      return next;
+    });
+    setSelectedPath(null);
+    setEditorContent('');
+    setSavedContent('');
+    setPreviewErrors([]);
+    setActiveProjectId(remaining[0]?.id ?? '');
+    setShowDeleteModal(false);
+    showToast(`Deleted ${deletedName}`);
+  }
+
+  async function handleDownloadZip() {
+    if (!activeProjectId) return;
+    setDownloading(true);
+    try {
+      const zip = new JSZip();
+      const project = projects.find((p) => p.id === activeProjectId);
+      const slug =
+        (project?.name || activeProjectId)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'project';
+
+      for (const file of files) {
+        if (openHands) {
+          const res = await fetch('/api/openhands/conversations/file', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...openHands, conversationId: activeProjectId, path: file.path }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { content: string };
+            zip.file(`${slug}/${file.path}`, data.content);
+          }
+        } else if (isRasterImageFile(file.path)) {
+          const encoded = file.path.split('/').map(encodeURIComponent).join('/');
+          const res = await fetch(`/preview/${encodeURIComponent(activeProjectId)}/${encoded}`);
+          if (res.ok) {
+            const blobData = await res.blob();
+            zip.file(`${slug}/${file.path}`, blobData);
+          }
+        } else {
+          const res = await fetch(
+            `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(file.path)}`
+          );
+          if (res.ok) {
+            const data = (await res.json()) as { content: string };
+            zip.file(`${slug}/${file.path}`, data.content);
+          }
+        }
+      }
+
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${slug}.zip`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`Exported ${slug}.zip (${files.length} files)`);
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  async function handleSendPrompt(promptText: string) {
+    if (agentRunning) return;
+
+    // Local Ubuntu PRoot Engine mode (phone executes git/npm/python3/bash via Termux bridge)
+    if (prootConnection) {
+      const targetKey = activeProjectId || 'proot';
+      const priorMessages = messagesByProject[targetKey] ?? [];
+      setMessagesByProject((prev) => ({
+        ...prev,
+        [targetKey]: [
+          ...(prev[targetKey] ?? []),
+          { id: makeId(), role: 'user', content: promptText, timestamp: nowLabel() },
+        ],
+      }));
+      setAgentRunning(true);
+      setLiveSteps([]);
+
+      const collectedSteps: AgentToolStep[] = [];
+      const controller = new AbortController();
+      agentAbortRef.current = controller;
+
+      try {
+        const result = await runProotAgentTurn({
+          conn: prootConnection,
+          backendUrl: appSettings.backendUrl,
+          message: promptText,
+          history: priorMessages.map((m) => ({ role: m.role, content: m.content })),
+          signal: controller.signal,
+          callbacks: {
+            onToolStart: (step) => {
+              collectedSteps.push(step);
+              setLiveSteps([...collectedSteps]);
+            },
+            onToolFinish: (finished) => {
+              const idx = collectedSteps.findIndex((s) => s.id === finished.id);
+              if (idx !== -1) collectedSteps[idx] = finished;
+              else collectedSteps.push(finished);
+              setLiveSteps([...collectedSteps]);
+            },
+            onFilesChanged: () => {
+              void loadFiles(targetKey);
+            },
+            onTerminalEntry: (entry) => {
+              setTerminalByProject((prev) => ({
+                ...prev,
+                [targetKey]: [
+                  ...(prev[targetKey] ?? []),
+                  { id: makeId(), ...entry, timestamp: nowLabel(), source: 'agent' },
+                ],
+              }));
+            },
+          },
+        });
+
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [targetKey]: [
+            ...(prev[targetKey] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: result.text,
+              toolSteps: [...collectedSteps],
+              sources: result.sources,
+              timestamp: nowLabel(),
+            },
+          ],
+        }));
+        await loadFiles(targetKey);
+      } catch (err) {
+        const cancelled = err instanceof Error && err.name === 'AbortError';
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [targetKey]: [
+            ...(prev[targetKey] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: cancelled
+                ? 'Stopped before finishing.'
+                : err instanceof Error
+                  ? err.message
+                  : 'Ubuntu PRoot agent error.',
+              toolSteps: [...collectedSteps],
+              timestamp: nowLabel(),
+              cancelled,
+              error: !cancelled,
+            },
+          ],
+        }));
+      } finally {
+        agentAbortRef.current = null;
+        setAgentRunning(false);
+        setLiveSteps([]);
+      }
+      return;
+    }
+
+    // Live OpenHands backend operator flow
+    if (openHands) {
+      setAgentRunning(true);
+      try {
+        let targetId = activeProjectId;
+        if (!targetId) {
+          const createRes = await fetch('/api/openhands/conversations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...openHands, initialMessage: promptText }),
+          });
+          const createData = (await createRes.json()) as {
+            conversation?: NormalizedOpenHandsConversation;
+            error?: string;
+          };
+          if (!createRes.ok || !createData.conversation) {
+            showToast(createData.error || 'OpenHands could not start session.');
+            return;
+          }
+          targetId = createData.conversation.id;
+          setProjects((prev) => [
+            {
+              id: targetId,
+              name: createData.conversation?.title ?? promptText.slice(0, 32),
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              fileCount: 0,
+            },
+            ...prev,
+          ]);
+          setActiveProjectId(targetId);
+        } else {
+          const sendRes = await fetch('/api/openhands/conversations/message', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...openHands, conversationId: targetId, message: promptText }),
+          });
+          if (!sendRes.ok) {
+            const errData = (await sendRes.json().catch(() => ({}))) as { error?: string };
+            showToast(errData.error || 'OpenHands rejected message.');
+            return;
+          }
+        }
+        await loadOpenHandsEvents(openHands, targetId);
+        await loadFiles(targetId);
+      } finally {
+        setAgentRunning(false);
+      }
+      return;
+    }
+
+    // Built-in zero-setup workspace flow
+    if (!activeProjectId) return;
+    const projectId = activeProjectId;
+    const priorMessages = messagesByProject[projectId] ?? [];
+
+    const userMsg: ChatMessage = {
+      id: makeId(),
+      role: 'user',
+      content: promptText,
+      timestamp: nowLabel(),
+    };
+
+    setMessagesByProject((prev) => ({
+      ...prev,
+      [projectId]: [...(prev[projectId] ?? []), userMsg],
+    }));
+    setAgentRunning(true);
+    setLiveSteps([]);
+
+    const collectedSteps: AgentToolStep[] = [];
+    let finalText = '';
+    let finalSources: WebSource[] = [];
+    let failedError: string | null = null;
+    let createdSnapshotId: string | undefined;
+    let wasCancelled = false;
+
+    const controller = new AbortController();
+    agentAbortRef.current = controller;
+
+    try {
+      const response = await fetch('/api/agent/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          projectId,
+          message: promptText,
+          history: priorMessages.map((m) => ({ role: m.role, content: m.content })),
+        }),
+      });
+
+      if (!response.ok || !response.body) {
+        const errData = await response.json().catch(() => ({ error: 'Request failed.' }));
+        throw new Error(errData.error || 'Agent request failed.');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const chunks = buffer.split('\n\n');
+        buffer = chunks.pop() ?? '';
+
+        for (const chunk of chunks) {
+          let eventName = 'message';
+          let dataLine = '';
+          for (const line of chunk.split('\n')) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+          }
+          if (!dataLine) continue;
+
+          const payload = JSON.parse(dataLine) as Record<string, unknown>;
+
+          if (eventName === 'tool_start') {
+            const step = payload as unknown as AgentToolStep;
+            collectedSteps.push(step);
+            setLiveSteps([...collectedSteps]);
+          } else if (eventName === 'tool_finish') {
+            const finished = payload as unknown as AgentToolStep;
+            const idx = collectedSteps.findIndex((s) => s.id === finished.id);
+            if (idx !== -1) {
+              collectedSteps[idx] = finished;
+            } else {
+              collectedSteps.push(finished);
+            }
+            setLiveSteps([...collectedSteps]);
+          } else if (eventName === 'files_changed') {
+            await loadFiles(projectId);
+            setPreviewVersion((v) => v + 1);
+          } else if (eventName === 'terminal_entry') {
+            const entry = payload as {
+              command: string;
+              stdout: string;
+              stderr: string;
+              exitCode: number;
+            };
+            setTerminalByProject((prev) => ({
+              ...prev,
+              [projectId]: [
+                ...(prev[projectId] ?? []),
+                {
+                  id: makeId(),
+                  ...entry,
+                  timestamp: nowLabel(),
+                  source: 'agent',
+                },
+              ],
+            }));
+          } else if (eventName === 'assistant_message') {
+            finalText = typeof payload.text === 'string' ? payload.text : '';
+            finalSources = Array.isArray(payload.sources) ? (payload.sources as WebSource[]) : [];
+          } else if (eventName === 'snapshot_created') {
+            if (typeof payload.snapshotId === 'string') {
+              createdSnapshotId = payload.snapshotId;
+            }
+          } else if (eventName === 'agent_cancelled') {
+            wasCancelled = true;
+          } else if (eventName === 'agent_error') {
+            failedError = typeof payload.error === 'string' ? payload.error : 'Agent error.';
+          }
+        }
+      }
+
+      if (wasCancelled) {
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [projectId]: [
+            ...(prev[projectId] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: 'Stopped before finishing.',
+              toolSteps: [...collectedSteps],
+              timestamp: nowLabel(),
+              cancelled: true,
+            },
+          ],
+        }));
+      } else if (failedError) {
+        const errText = failedError;
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [projectId]: [
+            ...(prev[projectId] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: errText,
+              toolSteps: [...collectedSteps],
+              timestamp: nowLabel(),
+              error: true,
+            },
+          ],
+        }));
+      } else {
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [projectId]: [
+            ...(prev[projectId] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: finalText || 'Done.',
+              toolSteps: [...collectedSteps],
+              sources: finalSources,
+              timestamp: nowLabel(),
+              snapshotId: createdSnapshotId,
+            },
+          ],
+        }));
+      }
+
+      await loadFiles(projectId);
+      await loadSnapshots(projectId);
+      if (selectedPath) {
+        await loadFileContent(projectId, selectedPath);
+      }
+      setPreviewVersion((v) => v + 1);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [projectId]: [
+            ...(prev[projectId] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: 'Stopped before finishing.',
+              toolSteps: [...collectedSteps],
+              timestamp: nowLabel(),
+              cancelled: true,
+            },
+          ],
+        }));
+        await loadFiles(projectId);
+        await loadSnapshots(projectId);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unable to reach agent backend.';
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [projectId]: [
+            ...(prev[projectId] ?? []),
+            {
+              id: makeId(),
+              role: 'assistant',
+              content: msg,
+              toolSteps: [...collectedSteps],
+              timestamp: nowLabel(),
+              error: true,
+            },
+          ],
+        }));
+      }
+    } finally {
+      agentAbortRef.current = null;
+      setAgentRunning(false);
+      setLiveSteps([]);
+    }
+  }
+
+  function handleStopAgent() {
+    agentAbortRef.current?.abort();
+  }
+
+  async function handleUndoSnapshot(snapshotId: string) {
+    if (!activeProjectId || openHands) return;
+    setUndoingSnapshotId(snapshotId);
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/undo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snapshotId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Could not undo changes.');
+        return;
+      }
+      setMessagesByProject((prev) => ({
+        ...prev,
+        [activeProjectId]: (prev[activeProjectId] ?? []).map((m) =>
+          m.snapshotId === snapshotId ? { ...m, snapshotUndone: true } : m
+        ),
+      }));
+      await loadFiles(activeProjectId);
+      await loadSnapshots(activeProjectId);
+      if (selectedPath) {
+        await loadFileContent(activeProjectId, selectedPath);
+      }
+      setPreviewVersion((v) => v + 1);
+      showToast('Restored workspace snapshot');
+    } finally {
+      setUndoingSnapshotId(null);
+    }
+  }
+
+  function handleFixPreviewErrors() {
+    if (previewErrors.length === 0 || agentRunning) return;
+    const summary = previewErrors
+      .map((err) => `- ${err.message}${err.line ? ` (line ${err.line})` : ''}`)
+      .join('\n');
+    const prompt = `Fix these runtime errors from the live preview:\n${summary}`;
+    setMobilePane('chat');
+    void handleSendPrompt(prompt);
+  }
+
+  const messages = messagesByProject[activeProjectId] ?? [];
+  const terminalEntries = terminalByProject[activeProjectId] ?? [];
+  const availableSnapshotIds = new Set(snapshotIdsByProject[activeProjectId] ?? []);
+
+  return (
+    <div className="h-screen flex flex-col bg-[#F6F7F9] text-[#0F172A] overflow-hidden">
+      <AgentHeader
+        projects={projects}
+        activeProjectId={activeProjectId}
+        onSelectProject={(nextId) => {
+          setSelectedPath(null);
+          setEditorContent('');
+          setSavedContent('');
+          setPreviewErrors([]);
+          setActiveProjectId(nextId);
+        }}
+        onNewProject={() => setShowNewProjectModal(true)}
+        onRenameProject={() => {
+          const current = projects.find((p) => p.id === activeProjectId);
+          setRenameValue(current?.name ?? '');
+          setShowRenameModal(true);
+        }}
+        onDeleteProject={() => setShowDeleteModal(true)}
+        onDownloadZip={handleDownloadZip}
+        downloading={downloading}
+        mobilePane={mobilePane}
+        onMobilePaneChange={setMobilePane}
+        openHandsConnected={Boolean(openHands)}
+        prootConnected={Boolean(prootConnection)}
+        onOpenOpenHands={() => setShowOpenHandsModal(true)}
+        hasUpdate={Boolean(updateResult?.hasUpdate)}
+        onOpenSettings={() => setShowSettingsModal(true)}
+      />
+
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-20 md:bottom-5 right-4 z-50 px-4 py-2.5 text-xs font-medium text-white bg-[#0F172A] rounded-lg shadow-lg"
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Desktop 3-pane IDE / Mobile 1-pane switched by bottom tabs */}
+      <main className="flex-1 min-h-0 pb-16 md:pb-0 grid grid-cols-1 md:grid-cols-[210px_minmax(340px,420px)_1fr]">
+        <div className={`${mobilePane === 'files' ? 'flex' : 'hidden'} md:flex flex-col min-h-0`}>
+          <FileSidebar
+            files={files}
+            selectedPath={selectedPath}
+            onSelectFile={handleSelectFile}
+            onCreateFile={handleCreateFile}
+            onDeleteFile={handleDeleteFile}
+            onUploadFiles={handleUploadFiles}
+            uploading={uploadingFiles}
+          />
+        </div>
+
+        <div className={`${mobilePane === 'chat' ? 'flex' : 'hidden'} md:flex flex-col min-h-0`}>
+          <AgentChatPane
+            messages={messages}
+            running={agentRunning}
+            liveSteps={liveSteps}
+            onSend={handleSendPrompt}
+            onStop={handleStopAgent}
+            onClearChat={() =>
+              setMessagesByProject((prev) => ({ ...prev, [activeProjectId]: [] }))
+            }
+            availableSnapshotIds={availableSnapshotIds}
+            onUndoSnapshot={handleUndoSnapshot}
+            undoingSnapshotId={undoingSnapshotId}
+          />
+        </div>
+
+        <div className={`${mobilePane === 'workspace' ? 'flex' : 'hidden'} md:flex flex-col min-h-0`}>
+          <WorkspacePane
+            projectId={openHands ? '' : activeProjectId}
+            activeTab={workspaceTab}
+            onTabChange={setWorkspaceTab}
+            previewVersion={previewVersion}
+            onRefreshPreview={() => {
+              setPreviewErrors([]);
+              setPreviewVersion((v) => v + 1);
+              if (openHands && activeProjectId) {
+                void loadOpenHandsEvents(openHands, activeProjectId);
+                void loadFiles(activeProjectId);
+              }
+            }}
+            previewErrors={previewErrors}
+            onClearPreviewErrors={() => setPreviewErrors([])}
+            onFixPreviewErrors={handleFixPreviewErrors}
+            selectedFilePath={selectedPath}
+            selectedFileContent={editorContent}
+            fileDirty={!openHands && editorContent !== savedContent}
+            onFileContentChange={setEditorContent}
+            onSaveFile={handleSaveFile}
+            onDeleteFile={handleDeleteFile}
+            savingFile={savingFile}
+            savedNotice={savedNotice}
+            terminalEntries={terminalEntries}
+            onRunCommand={handleRunCommand}
+            runningCommand={runningCommand}
+          />
+        </div>
+      </main>
+
+      <OpenHandsModal
+        open={showOpenHandsModal}
+        onClose={() => setShowOpenHandsModal(false)}
+        connection={openHands}
+        onConnect={(conn) => {
+          setProotConnection(null);
+          setOpenHands(conn);
+          setWorkspaceTab('terminal');
+          void loadProjects(conn);
+          showToast(`Connected to OpenHands (${conn.apiMode} API)`);
+        }}
+        onDisconnect={() => {
+          setOpenHands(null);
+          setWorkspaceTab('preview');
+          void loadProjects(null);
+          showToast('Switched back to built-in workspace');
+        }}
+      />
+
+      <SettingsModal
+        open={showSettingsModal}
+        onClose={() => setShowSettingsModal(false)}
+        settings={appSettings}
+        onSaveSettings={(next) => {
+          setAppSettings(next);
+          saveAppSettings(next);
+        }}
+        prootConnection={prootConnection}
+        onConnectProot={(conn) => {
+          setOpenHands(null);
+          setProotConnection(conn);
+          setWorkspaceTab('terminal');
+          void loadFiles(activeProjectId);
+          showToast(`Connected to Ubuntu PRoot (${conn.engine})`);
+        }}
+        onDisconnectProot={() => {
+          setProotConnection(null);
+          setWorkspaceTab('preview');
+          void loadFiles(activeProjectId);
+          showToast('Switched back to built-in workspace');
+        }}
+        updateResult={updateResult}
+        onUpdateResult={setUpdateResult}
+        onClearSavedHistory={() => {
+          setMessagesByProject({});
+          setTerminalByProject({});
+          try {
+            window.localStorage.removeItem(CHAT_STORAGE_KEY);
+            window.localStorage.removeItem(TERMINAL_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+        }}
+        onToast={showToast}
+      />
+
+      {showNewProjectModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-project-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        >
+          <form
+            onSubmit={handleCreateProject}
+            className="w-full max-w-sm bg-white border border-[#E2E6EC] rounded-2xl p-5 space-y-4 shadow-xl"
+          >
+            <h2 id="new-project-title" className="font-display text-base font-bold text-[#0F172A]">
+              {openHands ? 'Start OpenHands session' : 'Create new project'}
+            </h2>
+            <div>
+              <label htmlFor="new-project-name" className="block text-xs font-medium text-[#475569] mb-1.5">
+                {openHands ? 'Initial task or session name' : 'Project name'}
+              </label>
+              <input
+                id="new-project-name"
+                type="text"
+                value={newProjectName}
+                onChange={(e) => setNewProjectName(e.target.value)}
+                placeholder="Todo App, Portfolio, Game..."
+                autoFocus
+                className="w-full h-10 px-3 text-sm bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNewProjectModal(false);
+                  setNewProjectName('');
+                }}
+                className="h-9 px-3.5 text-xs font-medium text-[#475569] bg-[#F0F2F6] hover:bg-[#E2E6EC] rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer"
+              >
+                {openHands ? 'Start Session' : 'Create Project'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showRenameModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rename-project-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        >
+          <form
+            onSubmit={handleRenameProject}
+            className="w-full max-w-sm bg-white border border-[#E2E6EC] rounded-2xl p-5 space-y-4 shadow-xl"
+          >
+            <h2 id="rename-project-title" className="font-display text-base font-bold text-[#0F172A]">
+              Rename project
+            </h2>
+            <div>
+              <label htmlFor="rename-project-input" className="block text-xs font-medium text-[#475569] mb-1.5">
+                New project name
+              </label>
+              <input
+                id="rename-project-input"
+                type="text"
+                value={renameValue}
+                onChange={(e) => setRenameValue(e.target.value)}
+                maxLength={60}
+                autoFocus
+                className="w-full h-10 px-3 text-sm bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowRenameModal(false)}
+                className="h-9 px-3.5 text-xs font-medium text-[#475569] bg-[#F0F2F6] hover:bg-[#E2E6EC] rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!renameValue.trim()}
+                className="h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                Save name
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showDeleteModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-project-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        >
+          <div className="w-full max-w-sm bg-white border border-[#E2E6EC] rounded-2xl p-5 space-y-4 shadow-xl">
+            <h2 id="delete-project-title" className="font-display text-base font-bold text-[#0F172A]">
+              Delete project?
+            </h2>
+            <p className="text-xs leading-relaxed text-[#475569]">
+              This will permanently remove{' '}
+              <span className="font-semibold text-[#0F172A]">
+                {projects.find((p) => p.id === activeProjectId)?.name || 'this project'}
+              </span>{' '}
+              and its files from the temporary workspace.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDeleteModal(false)}
+                className="h-9 px-3.5 text-xs font-medium text-[#475569] bg-[#F0F2F6] hover:bg-[#E2E6EC] rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteProject()}
+                className="h-9 px-4 text-xs font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg cursor-pointer"
+              >
+                Delete project
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

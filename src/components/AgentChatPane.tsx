@@ -1,0 +1,326 @@
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Loader2,
+  Send,
+  Square,
+  Trash2,
+  Undo2,
+} from 'lucide-react';
+import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { AgentToolStep, ChatMessage } from '../types/agent';
+import { AgentMarkdown } from './AgentMarkdown';
+
+interface AgentChatPaneProps {
+  messages: ChatMessage[];
+  running: boolean;
+  liveSteps: AgentToolStep[];
+  onSend: (prompt: string) => void;
+  onStop: () => void;
+  onClearChat: () => void;
+  availableSnapshotIds: Set<string>;
+  onUndoSnapshot: (snapshotId: string) => Promise<void>;
+  undoingSnapshotId: string | null;
+}
+
+const STARTER_PROMPTS = [
+  'Build a sleek todo app with filters and categories',
+  'Create a modern scientific calculator app',
+  'Make a responsive personal portfolio landing page',
+  'Build a Pomodoro focus timer with session history',
+];
+
+function summarizeToolArgs(step: AgentToolStep): string {
+  const args = step.args || {};
+  if (typeof args.path === 'string') return args.path;
+  if (typeof args.command === 'string') return args.command;
+  if (typeof args.query === 'string') return args.query;
+  if (typeof args.url === 'string') return args.url;
+  return '';
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url.trim());
+}
+
+function ToolStepCard({ step }: { step: AgentToolStep }) {
+  const [expanded, setExpanded] = useState(false);
+  const argLabel = summarizeToolArgs(step);
+
+  return (
+    <div className="border border-[#E2E6EC] rounded-lg bg-[#F6F7F9] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs hover:bg-[#F0F2F6] transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {step.status === 'running' ? (
+            <Loader2 className="w-3.5 h-3.5 text-[#1D4ED8] animate-spin shrink-0" aria-hidden="true" />
+          ) : step.status === 'error' ? (
+            <AlertCircle className="w-3.5 h-3.5 text-[#B91C1C] shrink-0" aria-hidden="true" />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 text-[#15803D] shrink-0" aria-hidden="true" />
+          )}
+          <span className="font-mono font-medium text-[#0F172A] shrink-0">{step.name}</span>
+          {argLabel && (
+            <span className="font-mono text-[#64748B] truncate">{argLabel}</span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0 text-[#64748B]">
+          {typeof step.durationMs === 'number' && (
+            <span className="font-mono text-[10px] tabular-nums">{step.durationMs}ms</span>
+          )}
+          {expanded ? (
+            <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+          )}
+        </div>
+      </button>
+
+      {expanded && (
+        <div className="border-t border-[#E2E6EC] bg-white p-2.5 space-y-2 text-[11px] font-mono">
+          <div>
+            <p className="text-[#64748B] font-sans mb-1">Arguments</p>
+            <pre className="whitespace-pre-wrap break-words text-[#0F172A] bg-[#F6F7F9] rounded p-2 max-h-32 overflow-auto">
+              {JSON.stringify(step.args, null, 2)}
+            </pre>
+          </div>
+          {step.result && (
+            <div>
+              <p className="text-[#64748B] font-sans mb-1">Result</p>
+              <pre className="whitespace-pre-wrap break-words text-[#334155] bg-[#F6F7F9] rounded p-2 max-h-40 overflow-auto">
+                {step.result}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function AgentChatPane({
+  messages,
+  running,
+  liveSteps,
+  onSend,
+  onStop,
+  onClearChat,
+  availableSnapshotIds,
+  onUndoSnapshot,
+  undoingSnapshotId,
+}: AgentChatPaneProps) {
+  const [input, setInput] = useState('');
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, liveSteps, running]);
+
+  function submit() {
+    const trimmed = input.trim();
+    if (!trimmed || running) return;
+    setInput('');
+    onSend(trimmed);
+  }
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    submit();
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      submit();
+    }
+  }
+
+  return (
+    <section className="flex flex-col h-full bg-white md:border-r border-[#E2E6EC] min-w-0">
+      <div className="h-11 px-4 border-b border-[#E2E6EC] flex items-center justify-between gap-2 shrink-0">
+        <span className="text-xs font-semibold text-[#0F172A]">Agent</span>
+        {messages.length > 0 && (
+          <button
+            type="button"
+            onClick={onClearChat}
+            disabled={running}
+            aria-label="Clear conversation"
+            className="inline-flex items-center gap-1 text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer disabled:opacity-50"
+          >
+            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Clear</span>
+          </button>
+        )}
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-4 space-y-5">
+        {messages.length === 0 && !running && (
+          <div className="space-y-4 pt-2">
+            <div>
+              <h1 className="font-display text-lg font-bold text-[#0F172A]">
+                What should I build?
+              </h1>
+              <p className="mt-1 text-xs leading-relaxed text-[#475569]">
+                I can read, write, edit, and delete files, run safe commands, search DuckDuckGo, MDN, StackOverflow &amp; GitHub (no API key needed), read webpages, and check your live preview.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              {STARTER_PROMPTS.map((starter) => (
+                <button
+                  key={starter}
+                  type="button"
+                  onClick={() => onSend(starter)}
+                  className="w-full text-left px-3.5 py-2.5 text-xs font-medium text-[#0F172A] bg-[#F6F7F9] hover:bg-[#EFF6FF] hover:text-[#1D4ED8] border border-[#E2E6EC] hover:border-[#BFDBFE] rounded-lg transition-colors cursor-pointer"
+                >
+                  {starter}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {messages.map((msg) => (
+          <div key={msg.id} className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-[#475569]">
+                {msg.role === 'user' ? 'You' : 'Agent'}
+              </span>
+              <span className="text-[10px] font-mono tabular-nums text-[#94A3B8]">
+                {msg.timestamp}
+              </span>
+            </div>
+
+            {msg.toolSteps && msg.toolSteps.length > 0 && (
+              <div className="space-y-1.5">
+                {msg.toolSteps.map((step) => (
+                  <ToolStepCard key={step.id} step={step} />
+                ))}
+              </div>
+            )}
+
+            <div
+              className={`text-sm leading-relaxed break-words rounded-xl px-3.5 py-2.5 ${
+                msg.role === 'user'
+                  ? 'bg-[#EFF6FF] text-[#0F172A] border border-[#DBEAFE] whitespace-pre-wrap'
+                  : msg.error
+                    ? 'bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA] whitespace-pre-wrap'
+                    : msg.cancelled
+                      ? 'bg-[#F8FAFC] text-[#475569] border border-[#CBD5E1] italic'
+                      : 'bg-[#F6F7F9] text-[#0F172A] border border-[#E2E6EC]'
+              }`}
+            >
+              {msg.role === 'assistant' && !msg.error && !msg.cancelled ? (
+                <AgentMarkdown content={msg.content} />
+              ) : (
+                msg.content
+              )}
+            </div>
+
+            {msg.snapshotId && !msg.snapshotUndone && availableSnapshotIds.has(msg.snapshotId) && (
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => void onUndoSnapshot(msg.snapshotId!)}
+                  disabled={running || undoingSnapshotId === msg.snapshotId}
+                  className="inline-flex items-center gap-1.5 h-7 px-2.5 text-[11px] font-medium text-[#475569] bg-white hover:bg-[#FEF2F2] hover:text-[#B91C1C] border border-[#E2E6EC] hover:border-[#FECACA] rounded-md transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Undo2 className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {undoingSnapshotId === msg.snapshotId ? 'Restoring...' : 'Undo these changes'}
+                  </span>
+                </button>
+              </div>
+            )}
+
+            {msg.snapshotUndone && (
+              <p className="text-[11px] text-[#64748B]">Changes undone.</p>
+            )}
+
+            {msg.sources && msg.sources.some((s) => isSafeHttpUrl(s.url)) && (
+              <div className="flex flex-wrap gap-x-3 gap-y-1 pt-0.5">
+                {msg.sources
+                  .filter((src) => isSafeHttpUrl(src.url))
+                  .map((src) => (
+                    <a
+                      key={src.url}
+                      href={src.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] text-[#1D4ED8] hover:underline"
+                    >
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                      <span className="truncate max-w-[180px]">{src.title || src.url}</span>
+                    </a>
+                  ))}
+              </div>
+            )}
+          </div>
+        ))}
+
+        {running && (
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#1D4ED8]">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              <span>Working on your workspace...</span>
+            </div>
+            {liveSteps.length > 0 && (
+              <div className="space-y-1.5">
+                {liveSteps.map((step) => (
+                  <ToolStepCard key={step.id} step={step} />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div ref={bottomRef} />
+      </div>
+
+      <form onSubmit={handleSubmit} className="p-3 border-t border-[#E2E6EC] bg-white shrink-0">
+        <div className="flex items-end gap-2">
+          <label htmlFor="agent-prompt" className="sr-only">
+            Tell the agent what to build or change
+          </label>
+          <textarea
+            id="agent-prompt"
+            rows={2}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            disabled={running}
+            placeholder="Ask to create an app, edit files, delete a file, or check preview..."
+            className="flex-1 resize-none px-3 py-2 text-sm bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A] placeholder:text-[#64748B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white disabled:opacity-60"
+          />
+          {running ? (
+            <button
+              type="button"
+              onClick={onStop}
+              aria-label="Stop running agent"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] px-3 text-xs font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg transition-colors cursor-pointer shrink-0"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+              <span className="hidden sm:inline">Stop</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim()}
+              aria-label="Send instruction"
+              className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-3.5 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              <Send className="w-4 h-4" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+}

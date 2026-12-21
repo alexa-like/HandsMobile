@@ -1,0 +1,62 @@
+export type WorkspaceTab = 'preview' | 'code' | 'terminal' | 'search';
+export type MobilePane = 'chat' | 'files' | 'workspace';
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  fileCount: number;
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  size: number;
+  updatedAt: string;
+}
+
+export interface AgentToolStep {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  result?: string;
+  status: 'running' | 'done' | 'error';
+  durationMs?: number;
+}
+
+export interface WebSource {
+  url: string;
+  title?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  toolSteps?: AgentToolStep[];
+  sources?: WebSource[];
+  timestamp: string;
+  error?: boolean;
+  cancelled?: boolean;
+  snapshotId?: string;
+  snapshotUndone?: boolean;
+}
+
+export interface PreviewErrorEvent {
+  id: string;
+  message: string;
+  source?: string;
+  line?: number;
+  column?: number;
+  timestamp: string;
+}
+
+export interface TerminalEntry {
+  id: string;
+  command: string;
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timestamp: string;
+  source: 'agent' | 'user';
+}

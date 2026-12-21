@@ -1,0 +1,6 @@
+{
+  "name": "HandsMobile",
+  "description": "Live AI coding agent workspace where you describe apps and the agent reads, writes, edits, and deletes files, runs safe commands, searches the web, and previews the app live.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
