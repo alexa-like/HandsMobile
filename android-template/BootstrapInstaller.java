@@ -81,6 +81,14 @@ public final class BootstrapInstaller {
         env.put("CURL_CA_BUNDLE", PREFIX_PATH + "/etc/tls/cert.pem");
         env.put("npm_config_cache", HOME_PATH + "/.npm");
         env.put("HANDSMOBILE_APK", ctx.getPackageCodePath());
+        try {
+            RelocationServer relocServer = RelocationServer.ensureStarted();
+            env.put("HANDSMOBILE_RELOC_URL", relocServer.getRelocateUrl());
+            env.put("HANDSMOBILE_RELOC_HEALTH_URL", relocServer.getHealthUrl());
+            env.put("HANDSMOBILE_RELOC_TOKEN", relocServer.getToken());
+        } catch (Throwable ignored) {
+            // Hook script falls back to isolated app_process if server unavailable
+        }
         return env;
     }
 
@@ -97,7 +105,10 @@ public final class BootstrapInstaller {
         if (!workspaceDir.exists()) //noinspection ResultOfMethodCallIgnored
             workspaceDir.mkdirs();
 
-        boolean needsBootstrapExtract = forceReinstall || !new File(usrDir, "bin/bash").isFile();
+        boolean needsBootstrapExtract = forceReinstall
+            || !new File(usrDir, "bin/bash").isFile()
+            || !new File(usrDir, "bin/curl").isFile()
+            || !new File(usrDir, "bin/dpkg-deb").isFile();
 
         if (needsBootstrapExtract) {
             emit(listener, "resolve", 4, "Resolving latest Termux " + arch + " bootstrap release...", null);
@@ -127,31 +138,27 @@ public final class BootstrapInstaller {
                 cacheZip.delete();
             }
         } else {
-            emit(listener, "extract", 58, "Base Linux runtime already extracted; verifying hooks & tools...", null);
+            emit(listener, "extract", 58, "Base Linux runtime already extracted; updating hooks & tools...", null);
         }
 
         emit(listener, "configure", 62, "Configuring apt/dpkg package relocator & environment...", null);
         installRelocationHooksAndWrapper(ctx, usrDir, homeDir);
 
-        // Quick self-test of app_process RelocateCli
-        emit(listener, "configure", 66, "Testing on-device .deb relocator hook...", null);
-        int selfTestCode = runShellStreaming(
+        emit(listener, "configure", 66, "Verifying on-device .deb relocator service...", null);
+        runShellChecked(
             ctx,
-            "CLASSPATH=\"$HANDSMOBILE_APK\" /system/bin/app_process / ai.handsmb.RelocateCli --self-test",
+            "curl -fsS --noproxy '*' -H \"Authorization: Bearer $HANDSMOBILE_RELOC_TOKEN\" \"$HANDSMOBILE_RELOC_HEALTH_URL\"",
             homeDir,
-            line -> emit(listener, "configure", 67, "Relocator check: " + line, line)
+            line -> emit(listener, "configure", 68, "Relocator check: " + line, line)
         );
-        if (selfTestCode != 0) {
-            emit(
-                listener,
-                "configure",
-                67,
-                "Warning: app_process relocator self-test returned " + selfTestCode + " (continuing).",
-                "RelocateCli self-test exited " + selfTestCode
-            );
-        }
 
         emit(listener, "packages", 70, "Updating package index (apt-get update)...", null);
+        runShellStreaming(
+            ctx,
+            "DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true",
+            homeDir,
+            line -> emit(listener, "packages", 71, "Checking package database...", line)
+        );
         runShellChecked(
             ctx,
             "apt-get update",
@@ -552,7 +559,7 @@ public final class BootstrapInstaller {
         if (!tmpDir.exists()) //noinspection ResultOfMethodCallIgnored
             tmpDir.mkdirs();
         try {
-            Os.chmod(tmpDir.getAbsolutePath(), 0777);
+            Os.chmod(tmpDir.getAbsolutePath(), 0755);
         } catch (Throwable ignored) {}
 
         String apkPath = ctx.getPackageCodePath();
@@ -565,14 +572,50 @@ public final class BootstrapInstaller {
         String aptHookScript =
             "#!" + PREFIX_PATH + "/bin/sh\n"
                 + "set -eu\n"
+                + "PREFIX=\"" + PREFIX_PATH + "\"\n"
+                + "DEBS_FILE=\"${TMPDIR:-$PREFIX/tmp}/handsmobile-apt-debs-$$.txt\"\n"
+                + "RESP_FILE=\"${TMPDIR:-$PREFIX/tmp}/handsmobile-reloc-resp-$$.txt\"\n"
+                + "trap 'rm -f \"$DEBS_FILE\" \"$RESP_FILE\"' EXIT\n"
+                + ": > \"$DEBS_FILE\"\n"
+                + "while IFS= read -r line || [ -n \"$line\" ]; do\n"
+                + "  case \"$line\" in\n"
+                + "    *.deb)\n"
+                + "      if [ -f \"$line\" ]; then\n"
+                + "        printf '%s\\n' \"$line\" >> \"$DEBS_FILE\"\n"
+                + "      fi\n"
+                + "      ;;\n"
+                + "  esac\n"
+                + "done\n"
+                + "if [ ! -s \"$DEBS_FILE\" ]; then\n"
+                + "  exit 0\n"
+                + "fi\n"
+                + "if [ -n \"${HANDSMOBILE_RELOC_URL:-}\" ] && [ -n \"${HANDSMOBILE_RELOC_TOKEN:-}\" ] && [ -x \"$PREFIX/bin/curl\" ]; then\n"
+                + "  HTTP_CODE=$(\"$PREFIX/bin/curl\" -sS --noproxy '*' \\\n"
+                + "    -o \"$RESP_FILE\" -w \"%{http_code}\" \\\n"
+                + "    -H \"Authorization: Bearer $HANDSMOBILE_RELOC_TOKEN\" \\\n"
+                + "    -H \"Content-Type: text/plain; charset=utf-8\" \\\n"
+                + "    -H \"Expect:\" \\\n"
+                + "    --data-binary @\"$DEBS_FILE\" \\\n"
+                + "    \"$HANDSMOBILE_RELOC_URL\")\n"
+                + "  if [ \"$HTTP_CODE\" -lt 200 ] || [ \"$HTTP_CODE\" -ge 300 ]; then\n"
+                + "    echo \"HandsMobile relocator HTTP $HTTP_CODE:\" >&2\n"
+                + "    cat \"$RESP_FILE\" >&2 || true\n"
+                + "    exit 1\n"
+                + "  fi\n"
+                + "  exit 0\n"
+                + "fi\n"
                 + "APK_PATH=\"${HANDSMOBILE_APK:-" + apkPath + "}\"\n"
                 + "if [ ! -f \"$APK_PATH\" ]; then\n"
                 + "  APK_PATH=$(pm path " + TermuxRelocation.APP_PKG + " 2>/dev/null | head -n1 | sed 's/^package://')\n"
                 + "fi\n"
                 + "if [ -z \"$APK_PATH\" ] || [ ! -f \"$APK_PATH\" ]; then\n"
-                + "  exit 0\n"
+                + "  echo \"HandsMobile relocator: APK not found\" >&2\n"
+                + "  exit 1\n"
                 + "fi\n"
-                + "CLASSPATH=\"$APK_PATH\" exec /system/bin/app_process / ai.handsmb.RelocateCli --apt-stdin\n";
+                + "unset LD_LIBRARY_PATH || true\n"
+                + "export ANDROID_DATA=\"${TMPDIR:-$PREFIX/tmp}/android-data\"\n"
+                + "mkdir -p \"$ANDROID_DATA/dalvik-cache\"\n"
+                + "CLASSPATH=\"$APK_PATH\" exec /system/bin/app_process / ai.handsmb.RelocateCli --deb-list \"$DEBS_FILE\"\n";
         writeExecutableFile(aptHook, aptHookScript);
 
         File aptConfDir = new File(usrDir, "etc/apt/apt.conf.d");
@@ -599,21 +642,50 @@ public final class BootstrapInstaller {
         if (dpkgDistrib.exists()) {
             String dpkgWrapper =
                 "#!" + PREFIX_PATH + "/bin/sh\n"
-                    + "APK_PATH=\"${HANDSMOBILE_APK:-" + apkPath + "}\"\n"
-                    + "if [ ! -f \"$APK_PATH\" ]; then\n"
-                    + "  APK_PATH=$(pm path " + TermuxRelocation.APP_PKG + " 2>/dev/null | head -n1 | sed 's/^package://')\n"
+                    + "PREFIX=\"" + PREFIX_PATH + "\"\n"
+                    + "DEBS_FILE=\"${TMPDIR:-$PREFIX/tmp}/handsmobile-dpkg-debs-$$.txt\"\n"
+                    + "RESP_FILE=\"${TMPDIR:-$PREFIX/tmp}/handsmobile-dpkg-resp-$$.txt\"\n"
+                    + ": > \"$DEBS_FILE\"\n"
+                    + "for arg in \"$@\"; do\n"
+                    + "  case \"$arg\" in\n"
+                    + "    *.deb)\n"
+                    + "      if [ -f \"$arg\" ]; then\n"
+                    + "        printf '%s\\n' \"$arg\" >> \"$DEBS_FILE\"\n"
+                    + "      fi\n"
+                    + "      ;;\n"
+                    + "  esac\n"
+                    + "done\n"
+                    + "if [ -s \"$DEBS_FILE\" ]; then\n"
+                    + "  if [ -n \"${HANDSMOBILE_RELOC_URL:-}\" ] && [ -n \"${HANDSMOBILE_RELOC_TOKEN:-}\" ] && [ -x \"$PREFIX/bin/curl\" ]; then\n"
+                    + "    HTTP_CODE=$(\"$PREFIX/bin/curl\" -sS --noproxy '*' \\\n"
+                    + "      -o \"$RESP_FILE\" -w \"%{http_code}\" \\\n"
+                    + "      -H \"Authorization: Bearer $HANDSMOBILE_RELOC_TOKEN\" \\\n"
+                    + "      -H \"Content-Type: text/plain; charset=utf-8\" \\\n"
+                    + "      -H \"Expect:\" \\\n"
+                    + "      --data-binary @\"$DEBS_FILE\" \\\n"
+                    + "      \"$HANDSMOBILE_RELOC_URL\") || { rm -f \"$DEBS_FILE\" \"$RESP_FILE\"; exit 1; }\n"
+                    + "    if [ \"$HTTP_CODE\" -lt 200 ] || [ \"$HTTP_CODE\" -ge 300 ]; then\n"
+                    + "      echo \"HandsMobile relocator HTTP $HTTP_CODE:\" >&2\n"
+                    + "      cat \"$RESP_FILE\" >&2 || true\n"
+                    + "      rm -f \"$DEBS_FILE\" \"$RESP_FILE\"\n"
+                    + "      exit 1\n"
+                    + "    fi\n"
+                    + "  else\n"
+                    + "    APK_PATH=\"${HANDSMOBILE_APK:-" + apkPath + "}\"\n"
+                    + "    if [ ! -f \"$APK_PATH\" ]; then\n"
+                    + "      APK_PATH=$(pm path " + TermuxRelocation.APP_PKG + " 2>/dev/null | head -n1 | sed 's/^package://')\n"
+                    + "    fi\n"
+                    + "    if [ -n \"$APK_PATH\" ] && [ -f \"$APK_PATH\" ]; then\n"
+                    + "      (\n"
+                    + "        unset LD_LIBRARY_PATH || true\n"
+                    + "        export ANDROID_DATA=\"${TMPDIR:-$PREFIX/tmp}/android-data\"\n"
+                    + "        mkdir -p \"$ANDROID_DATA/dalvik-cache\"\n"
+                    + "        CLASSPATH=\"$APK_PATH\" /system/bin/app_process / ai.handsmb.RelocateCli --deb-list \"$DEBS_FILE\"\n"
+                    + "      ) || { rm -f \"$DEBS_FILE\" \"$RESP_FILE\"; exit 1; }\n"
+                    + "    fi\n"
+                    + "  fi\n"
                     + "fi\n"
-                    + "if [ -n \"$APK_PATH\" ] && [ -f \"$APK_PATH\" ]; then\n"
-                    + "  for arg in \"$@\"; do\n"
-                    + "    case \"$arg\" in\n"
-                    + "      *.deb)\n"
-                    + "        if [ -f \"$arg\" ]; then\n"
-                    + "          CLASSPATH=\"$APK_PATH\" /system/bin/app_process / ai.handsmb.RelocateCli \"$arg\"\n"
-                    + "        fi\n"
-                    + "        ;;\n"
-                    + "    esac\n"
-                    + "  done\n"
-                    + "fi\n"
+                    + "rm -f \"$DEBS_FILE\" \"$RESP_FILE\"\n"
                     + "exec \"" + PREFIX_PATH + "/bin/dpkg.distrib\" \"$@\"\n";
             writeExecutableFile(dpkgBin, dpkgWrapper);
 

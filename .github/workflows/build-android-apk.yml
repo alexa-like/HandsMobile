@@ -91,6 +91,7 @@ jobs:
           cp android-template/MainActivity.java android/app/src/main/java/ai/handsmb/MainActivity.java
           cp android-template/TermuxRelocation.java android/app/src/main/java/ai/handsmb/TermuxRelocation.java
           cp android-template/RelocateCli.java android/app/src/main/java/ai/handsmb/RelocateCli.java
+          cp android-template/RelocationServer.java android/app/src/main/java/ai/handsmb/RelocationServer.java
           cp android-template/BootstrapInstaller.java android/app/src/main/java/ai/handsmb/BootstrapInstaller.java
           cp android-template/LocalShellPlugin.java android/app/src/main/java/ai/handsmb/LocalShellPlugin.java
 

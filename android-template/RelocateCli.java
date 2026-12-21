@@ -1,16 +1,17 @@
 package ai.handsmb;
 
+import android.system.Os;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 /**
- * CLI helper invoked via Android's /system/bin/app_process from apt's DPkg::Pre-Install-Pkgs
- * hook and our dpkg wrapper so newly downloaded Termux .deb packages are relocated to
- * /data/data/ai.handsmb/files/usr before dpkg unpacks them.
+ * Helper used both in-process via RelocationServer and via /system/bin/app_process fallback
+ * to relocate downloaded Termux .deb archives from com.termux to ai.handsmb before dpkg unpacks them.
  */
 public final class RelocateCli {
     private static final String PREFIX = "/data/data/" + TermuxRelocation.APP_PKG + "/files/usr";
@@ -31,15 +32,13 @@ public final class RelocateCli {
 
         try {
             if ("--apt-stdin".equals(args[0])) {
-                BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    String trimmed = line.trim();
-                    if (trimmed.endsWith(".deb")) {
-                        File f = new File(trimmed);
-                        if (f.isFile()) {
-                            relocateDebFile(f);
-                        }
+                processDebListReader(new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)));
+            } else if ("--deb-list".equals(args[0]) && args.length >= 2) {
+                File listFile = new File(args[1]);
+                if (listFile.isFile()) {
+                    try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(new FileInputStream(listFile), StandardCharsets.UTF_8))) {
+                        processDebListReader(reader);
                     }
                 }
             } else {
@@ -65,6 +64,19 @@ public final class RelocateCli {
         }
     }
 
+    private static void processDebListReader(BufferedReader reader) throws IOException, InterruptedException {
+        String line;
+        while ((line = reader.readLine()) != null) {
+            String trimmed = line.trim();
+            if (trimmed.endsWith(".deb")) {
+                File f = new File(trimmed);
+                if (f.isFile()) {
+                    relocateDebFile(f);
+                }
+            }
+        }
+    }
+
     public static void relocateDebFile(File debFile) throws IOException, InterruptedException {
         File tmpBase = new File(PREFIX, "tmp");
         if (!tmpBase.exists()) {
@@ -75,25 +87,37 @@ public final class RelocateCli {
         if (!workDir.mkdirs()) {
             throw new IOException("Could not create temp dir: " + workDir.getAbsolutePath());
         }
+        safeChmod(workDir, 0755);
 
         try {
             File extractDir = new File(workDir, "pkg");
             if (!extractDir.mkdirs()) {
                 throw new IOException("Could not create extract dir: " + extractDir.getAbsolutePath());
             }
+            safeChmod(extractDir, 0755);
 
             String dpkgDeb = findDpkgDeb();
             runProcess(dpkgDeb, "-R", debFile.getAbsolutePath(), extractDir.getAbsolutePath());
 
-            int patchedFiles = TermuxRelocation.relocateTree(extractDir);
-            boolean hasRelocatedRoot = new File(extractDir, "data/data/" + TermuxRelocation.APP_PKG).exists();
-
-            if (patchedFiles == 0 && !hasRelocatedRoot) {
+            int patchedCount = TermuxRelocation.relocateTree(extractDir);
+            if (patchedCount == 0) {
                 return;
             }
 
+            // dpkg-deb -b refuses control directories with mode outside 0755..0775 or non-executable scripts
+            File debianDir = new File(extractDir, "DEBIAN");
+            if (debianDir.isDirectory()) {
+                safeChmod(debianDir, 0755);
+                for (String scriptName : new String[] { "preinst", "postinst", "prerm", "postrm", "config" }) {
+                    File script = new File(debianDir, scriptName);
+                    if (script.isFile()) {
+                        safeChmod(script, 0755);
+                    }
+                }
+            }
+
             File rebuiltDeb = new File(workDir, "rebuilt.deb");
-            runProcess(dpkgDeb, "-b", extractDir.getAbsolutePath(), rebuiltDeb.getAbsolutePath());
+            runProcess(dpkgDeb, "-b", "-Znone", extractDir.getAbsolutePath(), rebuiltDeb.getAbsolutePath());
 
             if (!rebuiltDeb.isFile() || rebuiltDeb.length() == 0) {
                 throw new IOException("dpkg-deb produced empty archive for " + debFile.getName());
@@ -107,6 +131,14 @@ public final class RelocateCli {
             }
         } finally {
             deleteRecursive(workDir);
+        }
+    }
+
+    private static void safeChmod(File file, int mode) {
+        try {
+            Os.chmod(file.getAbsolutePath(), mode);
+        } catch (Throwable ignored) {
+            // Best-effort POSIX chmod
         }
     }
 

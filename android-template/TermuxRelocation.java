@@ -146,7 +146,7 @@ public final class TermuxRelocation {
         }
         int modifiedCount = 0;
         modifiedCount += relocateEntriesRecursive(rootDir);
-        renameMatchingPathsRecursive(rootDir);
+        modifiedCount += renameMatchingPathsRecursive(rootDir);
         return modifiedCount;
     }
 
@@ -172,14 +172,15 @@ public final class TermuxRelocation {
         return count;
     }
 
-    private static void renameMatchingPathsRecursive(File dir) throws IOException {
+    private static int renameMatchingPathsRecursive(File dir) throws IOException {
         File[] children = dir.listFiles();
         if (children == null) {
-            return;
+            return 0;
         }
+        int renamedCount = 0;
         for (File child : children) {
             if (!isSymlink(child) && child.isDirectory()) {
-                renameMatchingPathsRecursive(child);
+                renamedCount += renameMatchingPathsRecursive(child);
             }
             String name = child.getName();
             if (name.contains(TERMUX_PKG)
@@ -189,9 +190,11 @@ public final class TermuxRelocation {
                 if (!renamed.equals(name)) {
                     File dest = new File(child.getParentFile(), renamed);
                     moveOrMerge(child, dest);
+                    renamedCount++;
                 }
             }
         }
+        return renamedCount;
     }
 
     private static void moveOrMerge(File src, File dst) throws IOException {
