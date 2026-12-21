@@ -195,12 +195,28 @@ public final class BootstrapInstaller {
             );
         }
 
-        emit(listener, "verify", 96, "Verifying git, node, npm, and python3...", null);
+        emit(listener, "verify", 96, "Verifying git, node, and python3...", null);
+        int verifyCode = runShellStreaming(
+            ctx,
+            "git --version && node --version && python3 --version",
+            workspaceDir,
+            line -> emit(listener, "verify", 98, "Verified: " + line, line)
+        );
+        if (verifyCode != 0) {
+            emit(listener, "verify", 97, "Installing npm package explicitly...", null);
+            runShellChecked(
+                ctx,
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" npm",
+                homeDir,
+                line -> emit(listener, "verify", 98, "Installing npm: " + line, line)
+            );
+        }
+
         runShellChecked(
             ctx,
             "git --version && node --version && npm --version && python3 --version",
             workspaceDir,
-            line -> emit(listener, "verify", 98, "Verified: " + line, line)
+            line -> emit(listener, "verify", 99, "Verified: " + line, line)
         );
 
         File marker = new File(usrDir, MARKER_FILENAME);
