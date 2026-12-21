@@ -9,9 +9,14 @@ const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 
 };
 
 export default defineConfig(() => {
+  const buildNum = Number(process.env.VITE_APP_BUILD || 0);
   return {
     define: {
-      __APP_VERSION__: JSON.stringify(pkg.version || '1.0.0'),
+      __APP_VERSION__: JSON.stringify(process.env.VITE_APP_VERSION || pkg.version || '1.0.0'),
+      __APP_BUILD__: JSON.stringify(Number.isFinite(buildNum) && buildNum > 0 ? buildNum : 0),
+      __APP_COMMIT__: JSON.stringify((process.env.VITE_APP_COMMIT || '').trim()),
+      __GITHUB_REPO__: JSON.stringify((process.env.VITE_GITHUB_REPO || '').trim()),
+      __DEFAULT_BACKEND_URL__: JSON.stringify((process.env.VITE_DEFAULT_BACKEND_URL || '').trim()),
     },
     plugins: [
       react(),

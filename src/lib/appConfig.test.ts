@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   compareSemver,
+  evaluateGithubReleases,
+  extractBuildNumber,
+  isReleaseNewer,
   normalizeGithubRepo,
   pickAndroidApkAsset,
   resolveApiUrl,
@@ -60,4 +63,83 @@ test('pickAndroidApkAsset chooses release HTTPS apk over non-apk assets', () => 
 test('resolveApiUrl joins backend URL and relative path cleanly', () => {
   assert.equal(resolveApiUrl('/api/projects'), '/api/projects');
   assert.equal(resolveApiUrl('api/projects', 'https://app.example.com/'), 'https://app.example.com/api/projects');
+});
+
+test('extractBuildNumber parses release titles, bodies, and APK filenames', () => {
+  assert.equal(extractBuildNumber('HandsMobile v1.0.0 (Build #1008)'), 1008);
+  assert.equal(extractBuildNumber('Build: #1012\nCommit: a1b2c3d'), 1012);
+  assert.equal(extractBuildNumber('HandsMobile-v1.0.0-b1015-debug.apk'), 1015);
+  assert.equal(extractBuildNumber('no build number here'), 0);
+});
+
+test('isReleaseNewer detects newer build numbers even when version string is unchanged', () => {
+  assert.equal(
+    isReleaseNewer({
+      currentVersion: '1.0.0',
+      currentBuild: 1004,
+      latestVersion: '1.0.0',
+      latestBuild: 1005,
+    }),
+    true
+  );
+  assert.equal(
+    isReleaseNewer({
+      currentVersion: '1.0.0',
+      currentBuild: 1005,
+      latestVersion: '1.0.0',
+      latestBuild: 1005,
+    }),
+    false
+  );
+  assert.equal(
+    isReleaseNewer({
+      currentVersion: '1.0.0',
+      currentBuild: 1005,
+      currentCommit: 'aaaa111',
+      latestVersion: '1.0.0',
+      latestBuild: 1005,
+      latestCommit: 'bbbb222',
+    }),
+    true
+  );
+});
+
+test('evaluateGithubReleases picks rolling latest build APK over older tagged version', () => {
+  const result = evaluateGithubReleases({
+    repo: 'alice/HandsMobile',
+    currentVersion: '1.0.0',
+    currentBuild: 1002,
+    releases: [
+      {
+        tag_name: 'latest',
+        name: 'HandsMobile v1.0.0 (Build #1007)',
+        body: 'Build: #1007\nCommit: abc1234',
+        published_at: '2026-12-21T10:00:00Z',
+        assets: [
+          {
+            name: 'HandsMobile-v1.0.0-b1007-debug.apk',
+            browser_download_url: 'https://github.com/alice/HandsMobile/releases/download/latest/HandsMobile-v1.0.0-b1007-debug.apk',
+            size: 5120000,
+          },
+        ],
+      },
+      {
+        tag_name: 'v1.0.0',
+        name: 'v1.0.0',
+        body: 'Build: #1001',
+        published_at: '2026-12-20T10:00:00Z',
+        assets: [
+          {
+            name: 'HandsMobile-v1.0.0-release.apk',
+            browser_download_url: 'https://github.com/alice/HandsMobile/releases/download/v1.0.0/HandsMobile-v1.0.0-release.apk',
+            size: 5000000,
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(result.hasUpdate, true);
+  assert.equal(result.latestBuild, 1007);
+  assert.equal(result.apkAsset?.name, 'HandsMobile-v1.0.0-b1007-debug.apk');
 });

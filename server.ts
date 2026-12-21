@@ -22,7 +22,11 @@ import {
   writeWorkspaceFile,
 } from './src/lib/workspaceSandbox.ts';
 import { runAgentStep, runCodingAgent, type AgentHistoryMessage } from './src/lib/agentRunner.ts';
-import { compareSemver, normalizeGithubRepo, pickAndroidApkAsset, type GithubReleaseAsset } from './src/lib/appConfig.ts';
+import {
+  evaluateGithubReleases,
+  normalizeGithubRepo,
+  type GithubReleaseRecord,
+} from './src/lib/appConfig.ts';
 import { fetchWebPage, searchFreeWeb, type SearchSourceFilter } from './src/lib/freeWebSearch.ts';
 import { buildSingleFileProotInstaller } from './src/lib/prootBridgeKit.ts';
 import {
@@ -121,14 +125,14 @@ async function createServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
-  // Allow installed HandsMobile Android APK (Capacitor WebView) origins to call API routes
+  // Allow installed HandsMobile Android APK (Capacitor WebView) origins to call API and preview routes
   const ALLOWED_APK_ORIGINS = new Set([
     'capacitor://localhost',
     'ionic://localhost',
     'https://localhost',
     'http://localhost',
   ]);
-  app.use('/api', (req, res, next) => {
+  const applyApkCors: express.RequestHandler = (req, res, next) => {
     const origin = req.headers.origin;
     if (origin && ALLOWED_APK_ORIGINS.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -141,7 +145,9 @@ async function createServer() {
       }
     }
     next();
-  });
+  };
+  app.use('/api', applyApkCors);
+  app.use('/preview', applyApkCors);
 
   // Read current build version from package.json
   const pkgPath = path.resolve(__dirname, 'package.json');
@@ -154,11 +160,45 @@ async function createServer() {
     }
   };
 
+  const detectServerGithubRepo = (): string => {
+    const envRepo = (process.env.GITHUB_REPOSITORY || process.env.HANDSMOBILE_GITHUB_REPO || '').trim();
+    if (envRepo) {
+      const check = normalizeGithubRepo(envRepo);
+      if (check.valid) return check.repo;
+    }
+    try {
+      const gitConfigPath = path.resolve(__dirname, '.git', 'config');
+      if (fs.existsSync(gitConfigPath)) {
+        const cfg = fs.readFileSync(gitConfigPath, 'utf-8');
+        const match = cfg.match(/github\.com[:/]([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?\s/i);
+        if (match?.[1]) {
+          const check = normalizeGithubRepo(match[1]);
+          if (check.valid) return check.repo;
+        }
+      }
+    } catch {
+      // Ignore missing .git/config
+    }
+    return '';
+  };
+
   app.get('/api/app/version', (_req, res) => {
     res.json({
       appName: 'HandsMobile',
       version: getCurrentVersion(),
+      githubRepo: detectServerGithubRepo(),
       updatedAt: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/backend/status', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'HandsMobile AI Backend',
+      version: getCurrentVersion(),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      githubRepo: detectServerGithubRepo(),
+      mode: process.env.NODE_ENV === 'production' ? 'production-backend' : 'development',
     });
   });
 
@@ -174,13 +214,38 @@ async function createServer() {
     res.send(buildSingleFileProotInstaller());
   });
 
-  // Check GitHub Releases for newer APK updates (validates owner/repo strictly)
+  // Check GitHub Releases (including rolling 'latest' build releases) for newer APK builds
   app.get('/api/updates/check', async (req, res) => {
-    const rawRepo = typeof req.query.repo === 'string' ? req.query.repo : '';
+    const queryRepo = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
+    const rawRepo = queryRepo || detectServerGithubRepo();
     const currentVersion =
       typeof req.query.currentVersion === 'string' && req.query.currentVersion.trim()
         ? req.query.currentVersion.trim().slice(0, 32)
         : getCurrentVersion();
+    const parsedBuild = Number(req.query.currentBuild || 0);
+    const currentBuild = Number.isFinite(parsedBuild) && parsedBuild > 0 ? Math.floor(parsedBuild) : 0;
+    const currentCommit =
+      typeof req.query.currentCommit === 'string' ? req.query.currentCommit.trim().slice(0, 40) : '';
+
+    if (!rawRepo) {
+      res.json({
+        configured: false,
+        repo: '',
+        currentVersion,
+        currentBuild,
+        currentCommit,
+        latestVersion: currentVersion,
+        latestBuild: currentBuild,
+        hasUpdate: false,
+        releaseUrl: '',
+        releaseName: '',
+        releaseNotes: '',
+        publishedAt: '',
+        apkAsset: null,
+        message: 'Automatic build updates connect to your repository once the APK is built via GitHub Actions.',
+      });
+      return;
+    }
 
     const check = normalizeGithubRepo(rawRepo);
     if (!check.valid) {
@@ -192,7 +257,7 @@ async function createServer() {
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
       const upstream = await fetch(
-        `https://api.github.com/repos/${check.repo}/releases/latest`,
+        `https://api.github.com/repos/${check.repo}/releases?per_page=10`,
         {
           headers: {
             Accept: 'application/vnd.github+json',
@@ -203,37 +268,25 @@ async function createServer() {
       );
       if (upstream.status === 404) {
         res.status(404).json({
-          error: `No published releases found yet for ${check.repo}. Push a version tag like v1.0.1 to publish an APK release.`,
+          error: `Repository ${check.repo} could not be accessed. Make sure it is public so the APK updater can read Releases.`,
         });
         return;
       }
       if (!upstream.ok) {
         res.status(upstream.status).json({
-          error: `GitHub API returned HTTP ${upstream.status}. Check that the repository is public.`,
+          error: `GitHub API returned HTTP ${upstream.status} while checking releases.`,
         });
         return;
       }
-      const data = (await upstream.json()) as {
-        tag_name?: string;
-        name?: string;
-        body?: string;
-        html_url?: string;
-        published_at?: string;
-        assets?: GithubReleaseAsset[];
-      };
-      const latestVersion = String(data.tag_name || '').trim().replace(/^v/i, '') || '0.0.0';
-      const apkAsset = pickAndroidApkAsset(Array.isArray(data.assets) ? data.assets : []);
-      res.json({
+      const releases = (await upstream.json()) as GithubReleaseRecord[];
+      const evaluated = evaluateGithubReleases({
         repo: check.repo,
+        releases: Array.isArray(releases) ? releases : [],
         currentVersion,
-        latestVersion,
-        hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
-        releaseUrl: typeof data.html_url === 'string' && /^https:\/\//i.test(data.html_url) ? data.html_url : '',
-        releaseName: typeof data.name === 'string' ? data.name.slice(0, 120) : `v${latestVersion}`,
-        releaseNotes: typeof data.body === 'string' ? data.body.slice(0, 4000) : '',
-        publishedAt: typeof data.published_at === 'string' ? data.published_at : '',
-        apkAsset,
+        currentBuild,
+        currentCommit,
       });
+      res.json(evaluated);
     } catch (err) {
       res.status(502).json({
         error:
@@ -1026,6 +1079,52 @@ async function createServer() {
   app.get('/preview/:projectId', servePreview);
   app.get('/preview/:projectId/*', servePreview);
 
+  const renderBackendStatusPage = (_req: express.Request, res: express.Response) => {
+    const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const version = getCurrentVersion();
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>HandsMobile AI Backend</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;background:#F6F7F9;color:#0F172A;margin:0;padding:24px;display:flex;min-height:100vh;align-items:center;justify-content:center;box-sizing:border-box}
+    .card{background:#fff;border:1px solid #E2E6EC;border-radius:16px;max-width:520px;width:100%;padding:24px;box-shadow:0 6px 24px rgba(15,23,42,.06)}
+    .badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;margin-bottom:12px}
+    .ok{background:#F0FDF4;color:#166534;border:1px solid #BBF7D0}
+    .warn{background:#FEF2F2;color:#B91C1C;border:1px solid #FECACA}
+    h1{margin:0 0 8px;font-size:20px}
+    p{margin:0 0 14px;font-size:14px;line-height:1.5;color:#475569}
+    .url-box{display:flex;gap:8px;align-items:center;background:#F6F7F9;border:1px solid #CBD2DC;border-radius:10px;padding:10px 12px;font-family:ui-monospace,monospace;font-size:12px;word-break:break-all;margin-bottom:16px}
+    button{background:#1D4ED8;color:#fff;border:none;border-radius:8px;padding:8px 12px;font-size:12px;font-weight:600;cursor:pointer;flex-shrink:0}
+    .meta{font-size:12px;color:#64748B;border-top:1px solid #E2E6EC;padding-top:12px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    a{color:#1D4ED8;text-decoration:none;font-weight:500}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge ${geminiReady ? 'ok' : 'warn'}">${geminiReady ? 'Google AI Backend Ready' : 'GEMINI_API_KEY Not Set'}</div>
+    <h1>HandsMobile AI Backend</h1>
+    <p>This deployment serves the Google AI agent, isolated app workspaces, live preview, web search, and update endpoints for the <strong>HandsMobile Android APK</strong>.</p>
+    <div class="url-box">
+      <span id="backend-origin" style="flex:1"></span>
+      <button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(location.origin).then(()=>{this.textContent='Copied!'})">Copy URL</button>
+    </div>
+    <p style="font-size:12px">Open <strong>HandsMobile</strong> on your Android phone &rarr; <strong>Settings</strong> &rarr; paste this URL as your <strong>Backend Server URL</strong> (or set <code>HANDSMOBILE_BACKEND_URL</code> in GitHub repository variables).</p>
+    <div class="meta">
+      <span>API v${version}</span>
+      <a href="/api/backend/status">JSON Status</a>
+    </div>
+  </main>
+  <script>document.getElementById('backend-origin').textContent=location.origin;</script>
+</body>
+</html>`);
+  };
+
+  app.get('/backend', renderBackendStatusPage);
+
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');
 
@@ -1040,9 +1139,13 @@ async function createServer() {
     });
     app.use(vite.middlewares);
   } else {
+    app.get('/', renderBackendStatusPage);
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('/app*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
+    });
+    app.get('*', (_req, res) => {
+      res.redirect(302, '/');
     });
   }
 

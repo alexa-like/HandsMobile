@@ -9,10 +9,13 @@ import { WorkspacePane } from './components/WorkspacePane';
 import {
   AppSettings,
   UpdateCheckResult,
-  getAppVersion,
+  evaluateGithubReleases,
+  getBakedGithubRepo,
+  getInstalledAppIdentity,
   loadAppSettings,
   resolveApiUrl,
   saveAppSettings,
+  type GithubReleaseRecord,
 } from './lib/appConfig';
 import {
   ProotConnection,
@@ -301,7 +304,9 @@ export default function App() {
   const loadSnapshots = useCallback(
     async (projectId: string) => {
       if (!projectId || openHands) return;
-      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/snapshots`);
+      const res = await fetch(
+        resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/snapshots`, appSettings.backendUrl)
+      );
       if (!res.ok) return;
       const data = (await res.json()) as { snapshots?: Array<{ id: string }> };
       setSnapshotIdsByProject((prev) => ({
@@ -309,30 +314,34 @@ export default function App() {
         [projectId]: (data.snapshots ?? []).map((s) => s.id),
       }));
     },
-    [openHands]
+    [openHands, appSettings.backendUrl]
   );
 
   const loadOpenHandsEvents = useCallback(
     async (conn: OpenHandsConnection, conversationId: string) => {
-      const res = await fetch('/api/openhands/conversations/events', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...conn, conversationId }),
-      });
+      const res = await fetch(
+        resolveApiUrl('/api/openhands/conversations/events', appSettings.backendUrl),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...conn, conversationId }),
+        }
+      );
       if (!res.ok) return;
       const data = (await res.json()) as { events: NormalizedOpenHandsEvent[] };
       const mapped = mapOpenHandsEventsToChatAndTerminal(data.events ?? []);
       setMessagesByProject((prev) => ({ ...prev, [conversationId]: mapped.messages }));
       setTerminalByProject((prev) => ({ ...prev, [conversationId]: mapped.terminal }));
     },
-    []
+    [appSettings.backendUrl]
   );
 
   const loadProjects = useCallback(
-    async (connOverride?: OpenHandsConnection | null) => {
+    async (connOverride?: OpenHandsConnection | null, backendOverride?: string) => {
       const activeConn = connOverride !== undefined ? connOverride : openHands;
+      const activeBackend = backendOverride !== undefined ? backendOverride : appSettings.backendUrl;
       if (activeConn) {
-        const res = await fetch('/api/openhands/conversations/list', {
+        const res = await fetch(resolveApiUrl('/api/openhands/conversations/list', activeBackend), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(activeConn),
@@ -378,33 +387,80 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Optional silent auto-check for new APK releases on launch
+  // Optional silent auto-check for new APK builds on launch
   useEffect(() => {
-    if (!appSettings.autoCheckUpdates || !appSettings.githubRepo) return;
+    if (!appSettings.autoCheckUpdates) return;
     let cancelled = false;
-    const url = resolveApiUrl(
-      `/api/updates/check?repo=${encodeURIComponent(appSettings.githubRepo)}&currentVersion=${encodeURIComponent(getAppVersion())}`,
-      appSettings.backendUrl
-    );
-    fetch(url)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: UpdateCheckResult | null) => {
-        if (!cancelled && data && typeof data.latestVersion === 'string') {
-          setUpdateResult(data);
-          if (data.hasUpdate) {
-            showToast(`New APK update available: v${data.latestVersion}`);
+
+    async function checkBuilds() {
+      const currentId = await getInstalledAppIdentity();
+      const repo = appSettings.githubRepo || getBakedGithubRepo();
+      const params = new URLSearchParams({
+        currentVersion: currentId.version,
+        currentBuild: String(currentId.build || 0),
+        currentCommit: currentId.commit || '',
+      });
+      if (repo) params.set('repo', repo);
+
+      try {
+        const url = resolveApiUrl(`/api/updates/check?${params.toString()}`, appSettings.backendUrl);
+        const res = await fetch(url);
+        if (res.ok) {
+          const data = (await res.json()) as UpdateCheckResult;
+          if (!cancelled && data && typeof data.hasUpdate === 'boolean') {
+            setUpdateResult(data);
+            if (data.hasUpdate) {
+              showToast(
+                data.latestBuild > 0
+                  ? `New APK build ready: Build #${data.latestBuild}`
+                  : `New APK update available: v${data.latestVersion}`
+              );
+            }
+            return;
           }
         }
-      })
-      .catch(() => {
-        // Ignore offline/network errors during silent background check
-      });
+      } catch {
+        // Fallback directly to GitHub Releases if repo is baked into APK
+      }
+
+      if (repo) {
+        try {
+          const ghRes = await fetch(
+            `https://api.github.com/repos/${repo}/releases?per_page=10`,
+            { headers: { Accept: 'application/vnd.github+json' } }
+          );
+          if (ghRes.ok) {
+            const releases = (await ghRes.json()) as GithubReleaseRecord[];
+            const evaluated = evaluateGithubReleases({
+              repo,
+              releases: Array.isArray(releases) ? releases : [],
+              currentVersion: currentId.version,
+              currentBuild: currentId.build,
+              currentCommit: currentId.commit,
+            });
+            if (!cancelled) {
+              setUpdateResult(evaluated);
+              if (evaluated.hasUpdate) {
+                showToast(
+                  evaluated.latestBuild > 0
+                    ? `New APK build ready: Build #${evaluated.latestBuild}`
+                    : `New APK update available: v${evaluated.latestVersion}`
+                );
+              }
+            }
+          }
+        } catch {
+          // Ignore offline errors during silent background check
+        }
+      }
+    }
+
+    void checkBuilds();
     return () => {
       cancelled = true;
     };
-    // Run only on launch or when repo/autoCheck toggles
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appSettings.autoCheckUpdates, appSettings.githubRepo]);
+  }, [appSettings.autoCheckUpdates, appSettings.githubRepo, appSettings.backendUrl]);
 
   // Persist chat & terminal history across browser refreshes (only for local workspace mode)
   useEffect(() => {
@@ -504,11 +560,14 @@ export default function App() {
       return;
     }
     if (!activeProjectId) return;
-    const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/file`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: filePath, content: '' }),
-    });
+    const res = await fetch(
+      resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}/file`, appSettings.backendUrl),
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: filePath, content: '' }),
+      }
+    );
     const data = await res.json();
     if (!res.ok) {
       throw new Error(data.error || 'Failed to create file.');
@@ -542,11 +601,14 @@ export default function App() {
     if (!activeProjectId || !selectedPath) return;
     setSavingFile(true);
     try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/file`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: selectedPath, content: editorContent }),
-      });
+      const res = await fetch(
+        resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}/file`, appSettings.backendUrl),
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: selectedPath, content: editorContent }),
+        }
+      );
       if (!res.ok) {
         const data = await res.json();
         showToast(data.error || 'Failed to save file.');
@@ -584,7 +646,10 @@ export default function App() {
     }
     if (!activeProjectId) return;
     const res = await fetch(
-      `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(filePath)}`,
+      resolveApiUrl(
+        `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(filePath)}`,
+        appSettings.backendUrl
+      ),
       { method: 'DELETE' }
     );
     if (!res.ok) {
@@ -633,11 +698,14 @@ export default function App() {
         });
       }
 
-      const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/upload`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ files: payload }),
-      });
+      const res = await fetch(
+        resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}/upload`, appSettings.backendUrl),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files: payload }),
+        }
+      );
       const data = await res.json();
       if (!res.ok) {
         showToast(data.error || 'Upload failed.');
@@ -685,11 +753,14 @@ export default function App() {
     if (!activeProjectId) return;
     setRunningCommand(true);
     try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/terminal`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command }),
-      });
+      const res = await fetch(
+        resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}/terminal`, appSettings.backendUrl),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command }),
+        }
+      );
       const data = await res.json();
       const entry: TerminalEntry = {
         id: makeId(),
@@ -716,11 +787,14 @@ export default function App() {
     const name = newProjectName.trim() || 'New App';
 
     if (openHands) {
-      const res = await fetch('/api/openhands/conversations', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...openHands, initialMessage: name }),
-      });
+      const res = await fetch(
+        resolveApiUrl('/api/openhands/conversations', appSettings.backendUrl),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...openHands, initialMessage: name }),
+        }
+      );
       if (!res.ok) {
         showToast('Failed to start OpenHands session.');
         return;
@@ -743,7 +817,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/projects', {
+    const res = await fetch(resolveApiUrl('/api/projects', appSettings.backendUrl), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name }),
@@ -767,11 +841,14 @@ export default function App() {
     const trimmed = renameValue.trim();
     if (!trimmed) return;
 
-    const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: trimmed }),
-    });
+    const res = await fetch(
+      resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}`, appSettings.backendUrl),
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: trimmed }),
+      }
+    );
     const data = (await res.json()) as { project?: ProjectSummary; error?: string };
     if (!res.ok || !data.project) {
       showToast(data.error || 'Unable to rename project.');
@@ -786,9 +863,10 @@ export default function App() {
     if (!activeProjectId || openHands || projects.length <= 1) return;
     const deletedId = activeProjectId;
     const deletedName = projects.find((p) => p.id === deletedId)?.name || 'project';
-    const res = await fetch(`/api/projects/${encodeURIComponent(deletedId)}`, {
-      method: 'DELETE',
-    });
+    const res = await fetch(
+      resolveApiUrl(`/api/projects/${encodeURIComponent(deletedId)}`, appSettings.backendUrl),
+      { method: 'DELETE' }
+    );
     const data = (await res.json().catch(() => ({}))) as { error?: string };
     if (!res.ok) {
       showToast(data.error || 'Unable to delete project.');
@@ -829,25 +907,33 @@ export default function App() {
 
       for (const file of files) {
         if (openHands) {
-          const res = await fetch('/api/openhands/conversations/file', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...openHands, conversationId: activeProjectId, path: file.path }),
-          });
+          const res = await fetch(
+            resolveApiUrl('/api/openhands/conversations/file', appSettings.backendUrl),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...openHands, conversationId: activeProjectId, path: file.path }),
+            }
+          );
           if (res.ok) {
             const data = (await res.json()) as { content: string };
             zip.file(`${slug}/${file.path}`, data.content);
           }
         } else if (isRasterImageFile(file.path)) {
           const encoded = file.path.split('/').map(encodeURIComponent).join('/');
-          const res = await fetch(`/preview/${encodeURIComponent(activeProjectId)}/${encoded}`);
+          const res = await fetch(
+            resolveApiUrl(`/preview/${encodeURIComponent(activeProjectId)}/${encoded}`, appSettings.backendUrl)
+          );
           if (res.ok) {
             const blobData = await res.blob();
             zip.file(`${slug}/${file.path}`, blobData);
           }
         } else {
           const res = await fetch(
-            `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(file.path)}`
+            resolveApiUrl(
+              `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(file.path)}`,
+              appSettings.backendUrl
+            )
           );
           if (res.ok) {
             const data = (await res.json()) as { content: string };
@@ -975,11 +1061,14 @@ export default function App() {
       try {
         let targetId = activeProjectId;
         if (!targetId) {
-          const createRes = await fetch('/api/openhands/conversations', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...openHands, initialMessage: promptText }),
-          });
+          const createRes = await fetch(
+            resolveApiUrl('/api/openhands/conversations', appSettings.backendUrl),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...openHands, initialMessage: promptText }),
+            }
+          );
           const createData = (await createRes.json()) as {
             conversation?: NormalizedOpenHandsConversation;
             error?: string;
@@ -1001,11 +1090,14 @@ export default function App() {
           ]);
           setActiveProjectId(targetId);
         } else {
-          const sendRes = await fetch('/api/openhands/conversations/message', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...openHands, conversationId: targetId, message: promptText }),
-          });
+          const sendRes = await fetch(
+            resolveApiUrl('/api/openhands/conversations/message', appSettings.backendUrl),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...openHands, conversationId: targetId, message: promptText }),
+            }
+          );
           if (!sendRes.ok) {
             const errData = (await sendRes.json().catch(() => ({}))) as { error?: string };
             showToast(errData.error || 'OpenHands rejected message.');
@@ -1059,7 +1151,7 @@ export default function App() {
 
     if (!projectId) {
       const offlineMsg =
-        'Could not reach the AI workspace server. If you are running the standalone Android APK, open Settings → APK Build to set your Backend Server URL, or connect Ubuntu PRoot in Settings → PRoot.';
+        'Could not reach the AI workspace server. If you are running the standalone Android APK, open Settings → Updates & AI to set your Deployed AI Studio Backend URL, or connect Ubuntu PRoot in Settings → PRoot.';
       setMessagesByProject((prev) => ({
         ...prev,
         [messageProjectKey]: [
@@ -1285,11 +1377,14 @@ export default function App() {
     if (!activeProjectId || openHands) return;
     setUndoingSnapshotId(snapshotId);
     try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/undo`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ snapshotId }),
-      });
+      const res = await fetch(
+        resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}/undo`, appSettings.backendUrl),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ snapshotId }),
+        }
+      );
       const data = await res.json();
       if (!res.ok) {
         showToast(data.error || 'Could not undo changes.');
@@ -1399,6 +1494,7 @@ export default function App() {
         <div className={`${mobilePane === 'workspace' ? 'flex' : 'hidden'} md:flex flex-col min-h-0`}>
           <WorkspacePane
             projectId={openHands ? '' : activeProjectId}
+            backendUrl={appSettings.backendUrl}
             activeTab={workspaceTab}
             onTabChange={setWorkspaceTab}
             previewVersion={previewVersion}
@@ -1430,6 +1526,7 @@ export default function App() {
 
       <OpenHandsModal
         open={showOpenHandsModal}
+        backendUrl={appSettings.backendUrl}
         onClose={() => setShowOpenHandsModal(false)}
         connection={openHands}
         onConnect={(conn) => {
@@ -1452,8 +1549,12 @@ export default function App() {
         onClose={() => setShowSettingsModal(false)}
         settings={appSettings}
         onSaveSettings={(next) => {
+          const backendChanged = next.backendUrl !== appSettings.backendUrl;
           setAppSettings(next);
           saveAppSettings(next);
+          if (backendChanged) {
+            void loadProjects(null, next.backendUrl);
+          }
         }}
         prootConnection={prootConnection}
         onConnectProot={(conn) => {

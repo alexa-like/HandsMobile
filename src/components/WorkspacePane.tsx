@@ -17,6 +17,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { FormEvent, useEffect, useState } from 'react';
+import { resolveApiUrl } from '../lib/appConfig';
 import { PreviewErrorEvent, TerminalEntry, WorkspaceTab } from '../types/agent';
 
 type SearchSource = 'all' | 'web' | 'docs' | 'stackoverflow' | 'github';
@@ -63,6 +64,7 @@ function isRasterImageFile(filePath: string | null): boolean {
 
 interface WorkspacePaneProps {
   projectId: string;
+  backendUrl?: string;
   activeTab: WorkspaceTab;
   onTabChange: (tab: WorkspaceTab) => void;
   previewVersion: number;
@@ -85,6 +87,7 @@ interface WorkspacePaneProps {
 
 export function WorkspacePane({
   projectId,
+  backendUrl,
   activeTab,
   onTabChange,
   previewVersion,
@@ -144,7 +147,7 @@ export function WorkspacePane({
     setHasSearched(true);
 
     try {
-      const res = await fetch('/api/search', {
+      const res = await fetch(resolveApiUrl('/api/search', backendUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: trimmed, source: searchSource }),
@@ -173,7 +176,7 @@ export function WorkspacePane({
     setReadingUrl(url);
     setSearchError(null);
     try {
-      const res = await fetch('/api/read-url', {
+      const res = await fetch(resolveApiUrl('/api/read-url', backendUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
@@ -191,7 +194,9 @@ export function WorkspacePane({
     }
   }
 
-  const previewUrl = projectId ? `/preview/${encodeURIComponent(projectId)}/?v=${previewVersion}` : '';
+  const previewUrl = projectId
+    ? resolveApiUrl(`/preview/${encodeURIComponent(projectId)}/?v=${previewVersion}`, backendUrl)
+    : '';
 
   return (
     <section className="flex flex-col h-full bg-[#F6F7F9] min-w-0">
@@ -393,10 +398,13 @@ export function WorkspacePane({
                 {isRasterImageFile(selectedFilePath) && projectId ? (
                   <div className="flex-1 flex flex-col items-center justify-center p-6 gap-3 bg-[#0F172A]">
                     <img
-                      src={`/preview/${encodeURIComponent(projectId)}/${selectedFilePath
-                        .split('/')
-                        .map(encodeURIComponent)
-                        .join('/')}?v=${previewVersion}`}
+                      src={resolveApiUrl(
+                        `/preview/${encodeURIComponent(projectId)}/${selectedFilePath
+                          .split('/')
+                          .map(encodeURIComponent)
+                          .join('/')}?v=${previewVersion}`,
+                        backendUrl
+                      )}
                       alt={selectedFilePath}
                       className="max-w-full max-h-[380px] rounded-lg border border-[#334155] bg-white object-contain"
                     />

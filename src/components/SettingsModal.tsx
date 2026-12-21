@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
+  Server,
   Settings,
   Smartphone,
   Terminal,
@@ -14,17 +15,21 @@ import {
   Unplug,
   X,
 } from 'lucide-react';
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import {
   AppSettings,
   UpdateCheckResult,
+  evaluateGithubReleases,
   formatBytes,
+  getAppBuild,
   getAppVersion,
+  getBakedGithubRepo,
+  getInstalledAppIdentity,
   getNativeApkUpdater,
-  normalizeGithubRepo,
   resolveApiUrl,
   validateBackendUrl,
   validateProotBridgeUrl,
+  type GithubReleaseRecord,
 } from '../lib/appConfig';
 import { buildSingleFileProotInstaller } from '../lib/prootBridgeKit';
 import { ProotConnection, probeProotBridge } from '../lib/prootClient';
@@ -61,10 +66,20 @@ export function SettingsModal({
   onToast,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
-  const [githubRepoInput, setGithubRepoInput] = useState(settings.githubRepo);
   const [backendUrlInput, setBackendUrlInput] = useState(settings.backendUrl);
   const [autoCheck, setAutoCheck] = useState(settings.autoCheckUpdates);
   const [generalError, setGeneralError] = useState<string | null>(null);
+  const [testingBackend, setTestingBackend] = useState(false);
+  const [backendStatus, setBackendStatus] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  const [identity, setIdentity] = useState(() => ({
+    version: getAppVersion(),
+    build: getAppBuild(),
+    commit: '',
+  }));
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [installingApk, setInstallingApk] = useState(false);
@@ -89,15 +104,63 @@ export function SettingsModal({
     message?: string;
   }>({ status: 'idle', progress: 0, bytes: 0 });
 
+  useEffect(() => {
+    if (!open) return;
+    setTab(initialTab);
+    setBackendUrlInput(settings.backendUrl);
+    setAutoCheck(settings.autoCheckUpdates);
+    void getInstalledAppIdentity().then(setIdentity);
+  }, [open, initialTab, settings.backendUrl, settings.autoCheckUpdates]);
+
   if (!open) return null;
 
-  const currentVersion = getAppVersion();
   const isNativeApk = Boolean(getNativeApkUpdater());
+  const bakedRepo = settings.githubRepo || getBakedGithubRepo();
   const installScriptOrigin = (
     settings.backendUrl || (typeof window !== 'undefined' ? window.location.origin : '')
   ).replace(/\/+$/, '');
   const installScriptUrl = resolveApiUrl('/api/proot/install.sh?download=1', settings.backendUrl);
   const oneLineInstallCmd = `curl -fsSL ${installScriptOrigin}/api/proot/install.sh | bash`;
+
+  async function handleTestBackend(rawUrl: string) {
+    const check = validateBackendUrl(rawUrl);
+    if (!check.valid) {
+      setGeneralError(check.reason ?? 'Invalid backend URL.');
+      setBackendStatus(null);
+      return;
+    }
+    setGeneralError(null);
+    setTestingBackend(true);
+    try {
+      const target = resolveApiUrl('/api/backend/status', check.normalizedUrl);
+      const res = await fetch(target);
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        geminiConfigured?: boolean;
+        service?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setBackendStatus({
+          ok: false,
+          message: `Backend returned HTTP ${res.status}. Make sure the AI Studio app is published and reachable.`,
+        });
+        return;
+      }
+      setBackendStatus({
+        ok: Boolean(data.geminiConfigured),
+        message: data.geminiConfigured
+          ? 'Connected to HandsMobile AI Backend — Google AI is ready.'
+          : 'Reached backend server, but GEMINI_API_KEY is not configured on that server.',
+      });
+    } catch {
+      setBackendStatus({
+        ok: false,
+        message: 'Could not reach that backend URL. Check that it starts with https:// and is deployed.',
+      });
+    } finally {
+      setTestingBackend(false);
+    }
+  }
 
   function handleSaveGeneral(e: FormEvent) {
     e.preventDefault();
@@ -109,65 +172,100 @@ export function SettingsModal({
       return;
     }
 
-    let cleanedRepo = '';
-    if (githubRepoInput.trim()) {
-      const repoCheck = normalizeGithubRepo(githubRepoInput);
-      if (!repoCheck.valid) {
-        setGeneralError(repoCheck.reason ?? 'Invalid GitHub repository.');
-        return;
-      }
-      cleanedRepo = repoCheck.repo;
-      setGithubRepoInput(cleanedRepo);
-    }
-
     onSaveSettings({
       ...settings,
       backendUrl: backendCheck.normalizedUrl,
-      githubRepo: cleanedRepo,
       autoCheckUpdates: autoCheck,
     });
     setBackendUrlInput(backendCheck.normalizedUrl);
     onToast('Settings saved');
+    if (backendCheck.normalizedUrl) {
+      void handleTestBackend(backendCheck.normalizedUrl);
+    }
   }
 
   async function handleCheckUpdates() {
     setUpdateError(null);
-    const repoCheck = normalizeGithubRepo(githubRepoInput);
-    if (!repoCheck.valid) {
-      setUpdateError(repoCheck.reason ?? 'Enter your GitHub repo (owner/repo) first.');
-      return;
-    }
-
     const backendCheck = validateBackendUrl(backendUrlInput);
     const base = backendCheck.valid ? backendCheck.normalizedUrl : settings.backendUrl;
+    const currentId = await getInstalledAppIdentity();
+    setIdentity(currentId);
 
     setCheckingUpdate(true);
     try {
-      const url = resolveApiUrl(
-        `/api/updates/check?repo=${encodeURIComponent(repoCheck.repo)}&currentVersion=${encodeURIComponent(currentVersion)}`,
-        base
-      );
+      const params = new URLSearchParams({
+        currentVersion: currentId.version,
+        currentBuild: String(currentId.build || 0),
+        currentCommit: currentId.commit || '',
+      });
+      if (bakedRepo) {
+        params.set('repo', bakedRepo);
+      }
+
+      const url = resolveApiUrl(`/api/updates/check?${params.toString()}`, base);
       const res = await fetch(url);
       const data = (await res.json().catch(() => ({}))) as UpdateCheckResult & { error?: string };
-      if (!res.ok) {
-        setUpdateError(data.error || `Could not check updates (HTTP ${res.status}).`);
+
+      if (res.ok && data && typeof data.hasUpdate === 'boolean') {
+        onUpdateResult(data);
+        if (data.hasUpdate) {
+          onToast(
+            data.latestBuild > 0
+              ? `New build ready: Build #${data.latestBuild}`
+              : `Update ready: v${data.latestVersion}`
+          );
+        } else if (data.configured === false) {
+          onToast('Build updater activates automatically in GitHub Actions APKs');
+        } else {
+          onToast(
+            currentId.build > 0
+              ? `Up to date (Build #${currentId.build})`
+              : `Up to date (v${currentId.version})`
+          );
+        }
         return;
       }
-      onUpdateResult(data);
-      onSaveSettings({
-        ...settings,
-        githubRepo: repoCheck.repo,
-        backendUrl: base,
-        autoCheckUpdates: autoCheck,
-      });
-      setGithubRepoInput(repoCheck.repo);
-      if (data.hasUpdate) {
-        onToast(`Update available: v${data.latestVersion}`);
-      } else {
-        onToast(`You are on the latest version (v${currentVersion})`);
+
+      throw new Error(data.error || `HTTP ${res.status}`);
+    } catch (backendErr) {
+      // Direct fallback for installed APKs when baked repo exists even if backend URL isn't set yet
+      if (bakedRepo) {
+        try {
+          const ghRes = await fetch(
+            `https://api.github.com/repos/${bakedRepo}/releases?per_page=10`,
+            { headers: { Accept: 'application/vnd.github+json' } }
+          );
+          if (ghRes.ok) {
+            const releases = (await ghRes.json()) as GithubReleaseRecord[];
+            const evaluated = evaluateGithubReleases({
+              repo: bakedRepo,
+              releases: Array.isArray(releases) ? releases : [],
+              currentVersion: currentId.version,
+              currentBuild: currentId.build,
+              currentCommit: currentId.commit,
+            });
+            onUpdateResult(evaluated);
+            if (evaluated.hasUpdate) {
+              onToast(
+                evaluated.latestBuild > 0
+                  ? `New build ready: Build #${evaluated.latestBuild}`
+                  : `Update ready: v${evaluated.latestVersion}`
+              );
+            } else {
+              onToast('Already on the latest build');
+            }
+            return;
+          }
+        } catch {
+          // Fall through to error message below
+        }
       }
-    } catch {
-      setUpdateError('Network error while checking GitHub Releases.');
+
+      setUpdateError(
+        backendErr instanceof Error
+          ? backendErr.message
+          : 'Could not check for new APK builds right now.'
+      );
     } finally {
       setCheckingUpdate(false);
     }
@@ -202,7 +300,6 @@ export function SettingsModal({
       return;
     }
 
-    // Browser fallback: trigger direct APK file download
     const link = document.createElement('a');
     link.href = asset.downloadUrl;
     link.download = asset.name;
@@ -312,7 +409,6 @@ export function SettingsModal({
       });
       onToast(`Downloaded install-handsmobile-proot.sh (${formatBytes(finalBytes)})`);
     } catch {
-      // Offline/local fallback using bundled script generator
       try {
         const script = buildSingleFileProotInstaller();
         const blob = new Blob([script], { type: 'text/x-shellscript;charset=utf-8' });
@@ -390,7 +486,7 @@ export function SettingsModal({
 
         <div className="px-4 pt-3 border-b border-[#E2E6EC] grid grid-cols-3 gap-1 shrink-0">
           {[
-            { id: 'updates' as const, label: 'Updates', icon: RefreshCw },
+            { id: 'updates' as const, label: 'Updates & AI', icon: RefreshCw },
             { id: 'proot' as const, label: 'PRoot', icon: Terminal },
             { id: 'apk' as const, label: 'APK Build', icon: Smartphone },
           ].map((item) => {
@@ -418,14 +514,15 @@ export function SettingsModal({
           {tab === 'updates' && (
             <>
               <div className="p-3.5 rounded-xl bg-[#F6F7F9] border border-[#E2E6EC] flex items-center justify-between gap-3">
-                <div>
+                <div className="min-w-0">
                   <p className="text-xs font-semibold text-[#0F172A]">
-                    HandsMobile v{currentVersion}
+                    HandsMobile v{identity.version}
+                    {identity.build > 0 ? ` · Build #${identity.build}` : ''}
                   </p>
                   <p className="text-[11px] text-[#64748B] mt-0.5">
                     {isNativeApk
-                      ? 'Running as installed Android APK (direct updates supported)'
-                      : 'Running in browser mode (downloads APK file to install)'}
+                      ? 'Installed Android APK — checks every new build automatically'
+                      : 'Preview mode — APK builds install updates directly on Android'}
                   </p>
                 </div>
                 <button
@@ -435,7 +532,7 @@ export function SettingsModal({
                   className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} aria-hidden="true" />
-                  <span>{checkingUpdate ? 'Checking...' : 'Check updates'}</span>
+                  <span>{checkingUpdate ? 'Checking...' : 'Check builds'}</span>
                 </button>
               </div>
 
@@ -451,26 +548,40 @@ export function SettingsModal({
                   className={`p-3.5 rounded-xl border space-y-2.5 ${
                     updateResult.hasUpdate
                       ? 'bg-[#EFF6FF] border-[#BFDBFE]'
-                      : 'bg-[#F0FDF4] border-[#BBF7D0]'
+                      : updateResult.configured === false
+                        ? 'bg-[#F8FAFC] border-[#CBD5E1]'
+                        : 'bg-[#F0FDF4] border-[#BBF7D0]'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <p
                         className={`text-xs font-semibold ${
-                          updateResult.hasUpdate ? 'text-[#1E40AF]' : 'text-[#166534]'
+                          updateResult.hasUpdate
+                            ? 'text-[#1E40AF]'
+                            : updateResult.configured === false
+                              ? 'text-[#334155]'
+                              : 'text-[#166534]'
                         }`}
                       >
                         {updateResult.hasUpdate
-                          ? `New update ready: v${updateResult.latestVersion}`
-                          : `Up to date (v${updateResult.latestVersion})`}
+                          ? updateResult.latestBuild > 0
+                            ? `New build ready: Build #${updateResult.latestBuild} (v${updateResult.latestVersion})`
+                            : `New build ready: v${updateResult.latestVersion}`
+                          : updateResult.configured === false
+                            ? 'Ready once built via GitHub Actions'
+                            : updateResult.latestBuild > 0
+                              ? `Up to date (Build #${updateResult.latestBuild})`
+                              : `Up to date (v${updateResult.latestVersion})`}
                       </p>
-                      <p className="text-[11px] text-[#475569] mt-0.5">
-                        {updateResult.releaseName}
-                        {updateResult.publishedAt
-                          ? ` · ${new Date(updateResult.publishedAt).toLocaleDateString()}`
-                          : ''}
-                      </p>
+                      {(updateResult.releaseName || updateResult.message) && (
+                        <p className="text-[11px] text-[#475569] mt-0.5">
+                          {updateResult.releaseName || updateResult.message}
+                          {updateResult.publishedAt
+                            ? ` · ${new Date(updateResult.publishedAt).toLocaleDateString()}`
+                            : ''}
+                        </p>
+                      )}
                     </div>
                     {updateResult.releaseUrl && (
                       <a
@@ -479,7 +590,7 @@ export function SettingsModal({
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] hover:underline shrink-0"
                       >
-                        <span>Release</span>
+                        <span>Build</span>
                         <ExternalLink className="w-3 h-3" aria-hidden="true" />
                       </a>
                     )}
@@ -511,7 +622,7 @@ export function SettingsModal({
 
                   {updateResult.hasUpdate && !updateResult.apkAsset && (
                     <p className="text-[11px] text-[#B45309]">
-                      This release has no APK file attached yet. Wait for the GitHub Actions APK build to finish.
+                      This build has no APK file attached yet. Wait a minute for GitHub Actions to finish uploading.
                     </p>
                   )}
                 </div>
@@ -519,37 +630,50 @@ export function SettingsModal({
 
               <form onSubmit={handleSaveGeneral} className="space-y-4">
                 <div>
-                  <label htmlFor="settings-github-repo" className="block text-xs font-medium text-[#334155] mb-1.5">
-                    GitHub repository for APK auto-updates
+                  <label htmlFor="settings-backend-url" className="flex items-center gap-1.5 text-xs font-medium text-[#334155] mb-1.5">
+                    <Server className="w-3.5 h-3.5 text-[#1D4ED8]" aria-hidden="true" />
+                    <span>Deployed AI Studio Backend URL (for Google AI in APK)</span>
                   </label>
-                  <input
-                    id="settings-github-repo"
-                    type="text"
-                    value={githubRepoInput}
-                    onChange={(e) => setGithubRepoInput(e.target.value)}
-                    placeholder="your-username/HandsMobile"
-                    className="w-full h-10 px-3 text-sm font-mono bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white"
-                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="settings-backend-url"
+                      type="text"
+                      value={backendUrlInput}
+                      onChange={(e) => {
+                        setBackendUrlInput(e.target.value);
+                        setBackendStatus(null);
+                      }}
+                      placeholder="https://your-published-app.run.app"
+                      className="flex-1 min-w-0 h-10 px-3 text-sm font-mono bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleTestBackend(backendUrlInput)}
+                      disabled={testingBackend}
+                      className="h-10 px-3 text-xs font-medium text-[#0F172A] bg-[#F0F2F6] hover:bg-[#E2E6EC] border border-[#CBD2DC] rounded-lg cursor-pointer shrink-0 disabled:opacity-60"
+                    >
+                      {testingBackend ? 'Testing...' : 'Test'}
+                    </button>
+                  </div>
                   <p className="mt-1 text-[11px] text-[#64748B]">
-                    Checks public GitHub Releases for newer APK builds.
+                    Publish this app in AI Studio to get your HTTPS backend URL, then paste it here inside the Android APK so Google AI works safely without exposing keys.
                   </p>
-                </div>
-
-                <div>
-                  <label htmlFor="settings-backend-url" className="block text-xs font-medium text-[#334155] mb-1.5">
-                    Hosted backend URL (for installed APK)
-                  </label>
-                  <input
-                    id="settings-backend-url"
-                    type="text"
-                    value={backendUrlInput}
-                    onChange={(e) => setBackendUrlInput(e.target.value)}
-                    placeholder="Leave empty in browser, or https://your-app.run.app"
-                    className="w-full h-10 px-3 text-sm font-mono bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white"
-                  />
-                  <p className="mt-1 text-[11px] text-[#64748B]">
-                    Keeps your Gemini API key safely on your server when running as an Android APK.
-                  </p>
+                  {backendStatus && (
+                    <div
+                      className={`mt-2 flex items-start gap-2 p-2.5 rounded-lg border text-xs ${
+                        backendStatus.ok
+                          ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
+                          : 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
+                      }`}
+                    >
+                      {backendStatus.ok ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      )}
+                      <span>{backendStatus.message}</span>
+                    </div>
+                  )}
                 </div>
 
                 <label className="flex items-center gap-2.5 text-xs text-[#334155] cursor-pointer">
@@ -559,7 +683,7 @@ export function SettingsModal({
                     onChange={(e) => setAutoCheck(e.target.checked)}
                     className="w-4 h-4 accent-[#1D4ED8] rounded"
                   />
-                  <span>Check for new APK updates automatically on launch</span>
+                  <span>Check for new APK builds automatically on launch</span>
                 </label>
 
                 {generalError && (
@@ -877,37 +1001,23 @@ export function SettingsModal({
           {tab === 'apk' && (
             <div className="space-y-4 text-xs text-[#334155] leading-relaxed">
               <div className="p-3.5 rounded-xl bg-[#F6F7F9] border border-[#E2E6EC] space-y-1.5">
-                <p className="font-semibold text-[#0F172A]">Automatic APK builds via GitHub Actions</p>
+                <p className="font-semibold text-[#0F172A]">Consistent signing & automatic build updates</p>
                 <p className="text-[#475569]">
-                  This project includes <span className="font-mono">.github/workflows/build-android-apk.yml</span> and a native Android in-app updater template (<span className="font-mono">android-template/ApkUpdaterPlugin.java</span>).
-                </p>
-              </div>
-
-              <div className="space-y-2">
-                <p className="font-semibold text-[#0F172A]">1. Build your first installable APK</p>
-                <p className="text-[#475569]">
-                  Sync this project to your GitHub repository. GitHub Actions automatically builds the APK on every push to <span className="font-mono">main</span> and lets you download it from the <strong>Actions</strong> tab.
-                </p>
-              </div>
-
-              <div className="space-y-2">
-                <p className="font-semibold text-[#0F172A]">2. Publish an update directly to your installed APK</p>
-                <p className="text-[#475569]">
-                  Bump <span className="font-mono">version</span> in <span className="font-mono">package.json</span> (for example to <span className="font-mono">1.0.1</span>), then push a matching tag:
-                </p>
-                <pre className="p-2.5 rounded-lg bg-[#0F172A] text-[#F1F5F9] font-mono text-[11px] overflow-x-auto">{`git tag v1.0.1\ngit push origin v1.0.1`}</pre>
-                <p className="text-[#475569]">
-                  GitHub Actions publishes a Release with the new <span className="font-mono">.apk</span> attached. Your installed app detects it under <strong>Updates</strong> and lets you download and install it directly.
+                  Every push to <span className="font-mono">main</span> signs the APK with the same project debug keystore and publishes a fresh build to the rolling <span className="font-mono">latest</span> GitHub Release so updates install smoothly over the existing APK—no version bump or repo input needed.
                 </p>
               </div>
 
               <div className="space-y-1.5">
-                <p className="font-semibold text-[#0F172A]">3. Optional release signing secrets</p>
+                <p className="font-semibold text-[#0F172A]">1. Connect APK to your AI Studio backend</p>
                 <p className="text-[#475569]">
-                  Without secrets, Actions builds a ready-to-install debug APK. To publish signed release APKs that update smoothly over each other, add these repository secrets on GitHub:
+                  Publish this app in AI Studio (Cloud Run) to start the backend website. Either paste that <span className="font-mono">https://...</span> URL once in <strong>Updates &amp; AI → Backend URL</strong>, or save it in your GitHub repository variable <span className="font-mono">HANDSMOBILE_BACKEND_URL</span> so every built APK has it built in automatically.
                 </p>
-                <p className="font-mono text-[11px] text-[#0F172A] bg-[#F6F7F9] border border-[#E2E6EC] rounded-lg p-2.5">
-                  ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="font-semibold text-[#0F172A]">2. Replacing older builds</p>
+                <p className="text-[#475569]">
+                  If your phone already has an older APK built before the shared debug keystore was added, uninstall that old copy once before installing the new build. After that, every new build updates directly in place without package conflicts.
                 </p>
               </div>
             </div>

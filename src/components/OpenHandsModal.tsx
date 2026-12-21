@@ -1,5 +1,6 @@
 import { AlertCircle, CheckCircle2, Download, PlugZap, Unplug, X } from 'lucide-react';
 import { FormEvent, useState } from 'react';
+import { resolveApiUrl } from '../lib/appConfig';
 import { downloadOpenHandsDockerKit } from '../lib/openhandsDockerKit';
 import { OpenHandsApiMode, validatePublicOpenHandsUrl } from '../lib/openhandsProxy';
 
@@ -11,6 +12,7 @@ export interface OpenHandsConnection {
 
 interface OpenHandsModalProps {
   open: boolean;
+  backendUrl?: string;
   onClose: () => void;
   connection: OpenHandsConnection | null;
   onConnect: (conn: OpenHandsConnection) => void;
@@ -19,6 +21,7 @@ interface OpenHandsModalProps {
 
 export function OpenHandsModal({
   open,
+  backendUrl,
   onClose,
   connection,
   onConnect,
@@ -45,7 +48,7 @@ export function OpenHandsModal({
 
     setTesting(true);
     try {
-      const res = await fetch('/api/openhands/probe', {
+      const res = await fetch(resolveApiUrl('/api/openhands/probe', backendUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ baseUrl: check.normalizedUrl, token: tokenInput }),

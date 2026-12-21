@@ -33,16 +33,24 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
-      - name: Read app version from package.json
+      - name: Read app version and build number
         id: meta
         run: |
           VERSION=$(node -p "require('./package.json').version || '1.0.0'")
           VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
+          SHORT_SHA="${GITHUB_SHA::7}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "Building HandsMobile v$VERSION (versionCode $VERSION_CODE)"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Building HandsMobile v$VERSION (Build #$VERSION_CODE, commit $SHORT_SHA)"
 
       - name: Install dependencies & build web bundle
+        env:
+          VITE_APP_VERSION: ${{ steps.meta.outputs.version }}
+          VITE_APP_BUILD: ${{ steps.meta.outputs.version_code }}
+          VITE_APP_COMMIT: ${{ steps.meta.outputs.short_sha }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_DEFAULT_BACKEND_URL: ${{ vars.HANDSMOBILE_BACKEND_URL || '' }}
         run: |
           npm install --no-audit --no-fund
           npm run build
@@ -54,11 +62,16 @@ jobs:
             npx cap add android
           fi
 
-      - name: Configure Android permissions, loopback PRoot security, and ApkUpdater plugin
+      - name: Configure Android permissions, loopback PRoot security, consistent signing key, and ApkUpdater plugin
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
+          mkdir -p "$HOME/.android"
+          cp android-template/handsmobile-debug.keystore "$HOME/.android/debug.keystore"
+          cp android-template/handsmobile-debug.keystore android/app/debug.keystore
+          keytool -list -keystore android/app/debug.keystore -storepass android
+
           mkdir -p android/app/src/main/res/xml
           cp android-template/network_security_config.xml android/app/src/main/res/xml/network_security_config.xml
           cp android-template/file_paths.xml android/app/src/main/res/xml/file_paths.xml
@@ -91,17 +104,31 @@ jobs:
             }
             fs.writeFileSync(manifestPath, xml, "utf-8");
 
-            // Stamp versionName & versionCode from package.json
+            // Stamp versionName, versionCode, and deterministic debug signingConfig
             const gradlePath = "android/app/build.gradle";
             let gradle = fs.readFileSync(gradlePath, "utf-8");
             gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${process.env.APP_VERSION_CODE}`);
             gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${process.env.APP_VERSION}"`);
+            if (!gradle.includes("handsmobile-debug-signing")) {
+              const debugSigningBlock = [
+                "    // handsmobile-debug-signing",
+                "    signingConfigs {",
+                "        debug {",
+                "            storeFile file(\"debug.keystore\")",
+                "            storePassword \"android\"",
+                "            keyAlias \"androiddebugkey\"",
+                "            keyPassword \"android\"",
+                "        }",
+                "    }",
+              ].join("\n");
+              gradle = gradle.replace(/android\s*\{/, `android {\n${debugSigningBlock}`);
+            }
             fs.writeFileSync(gradlePath, gradle, "utf-8");
           '
 
           npx cap sync android
 
-      - name: Build Android APK (signed release if secrets exist, otherwise debug)
+      - name: Build Android APK (signed release if secrets exist, otherwise consistent debug key)
         id: build
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -119,11 +146,11 @@ jobs:
               -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
               -Pandroid.injected.signing.key.password="$KEY_PASS"
             rm -f app/release.keystore
-            OUT_APK="HandsMobile-v${{ steps.meta.outputs.version }}-release.apk"
+            OUT_APK="HandsMobile-v${{ steps.meta.outputs.version }}-b${{ steps.meta.outputs.version_code }}-release.apk"
             cp app/build/outputs/apk/release/app-release.apk "../$OUT_APK"
           else
             ./gradlew assembleDebug --no-daemon
-            OUT_APK="HandsMobile-v${{ steps.meta.outputs.version }}-debug.apk"
+            OUT_APK="HandsMobile-v${{ steps.meta.outputs.version }}-b${{ steps.meta.outputs.version_code }}-debug.apk"
             cp app/build/outputs/apk/debug/app-debug.apk "../$OUT_APK"
           fi
           echo "apk_file=$OUT_APK" >> "$GITHUB_OUTPUT"
@@ -132,13 +159,45 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HandsMobile-APK-v${{ steps.meta.outputs.version }}
+          name: HandsMobile-APK-b${{ steps.meta.outputs.version_code }}
           path: ${{ steps.build.outputs.apk_file }}
           retention-days: 30
 
-      - name: Publish GitHub Release on version tags (enables in-app auto-update)
+      - name: Prune previous APK assets on rolling latest release
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            ASSETS=$(gh release view latest --repo "${{ github.repository }}" --json assets -q '.assets[].name' || true)
+            for asset in $ASSETS; do
+              if [[ "$asset" == *.apk ]]; then
+                gh release delete-asset latest "$asset" --repo "${{ github.repository }}" --yes || true
+              fi
+            done
+          fi
+
+      - name: Publish rolling APK release (enables build-by-build in-app auto-update)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: HandsMobile v${{ steps.meta.outputs.version }} (Build #${{ steps.meta.outputs.version_code }})
+          body: |
+            Automated build from `${{ github.ref_name }}`
+            Build: #${{ steps.meta.outputs.version_code }}
+            Commit: ${{ steps.meta.outputs.short_sha }}
+          files: ${{ steps.build.outputs.apk_file }}
+          make_latest: true
+
+      - name: Publish tagged GitHub Release on version tags
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: HandsMobile v${{ steps.meta.outputs.version }} (Build #${{ steps.meta.outputs.version_code }})
+          body: |
+            Release `${{ github.ref_name }}`
+            Build: #${{ steps.meta.outputs.version_code }}
+            Commit: ${{ steps.meta.outputs.short_sha }}
           files: ${{ steps.build.outputs.apk_file }}
           generate_release_notes: true
