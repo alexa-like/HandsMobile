@@ -68,9 +68,18 @@ jobs:
           APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           mkdir -p "$HOME/.android"
-          cp android-template/handsmobile-debug.keystore "$HOME/.android/debug.keystore"
-          cp android-template/handsmobile-debug.keystore android/app/debug.keystore
-          keytool -list -keystore android/app/debug.keystore -storepass android
+          rm -f "$HOME/.android/debug.keystore" android/app/debug.keystore
+          keytool -importkeystore \
+            -srckeystore android-template/handsmobile-debug.keystore \
+            -srcstoretype PKCS12 \
+            -srcstorepass android \
+            -destkeystore android/app/debug.keystore \
+            -deststoretype JKS \
+            -deststorepass android \
+            -destkeypass android \
+            -noprompt
+          cp android/app/debug.keystore "$HOME/.android/debug.keystore"
+          keytool -list -keystore android/app/debug.keystore -storetype JKS -storepass android
 
           mkdir -p android/app/src/main/res/xml
           cp android-template/network_security_config.xml android/app/src/main/res/xml/network_security_config.xml
@@ -104,7 +113,7 @@ jobs:
             }
             fs.writeFileSync(manifestPath, xml, "utf-8");
 
-            // Stamp versionName, versionCode, and deterministic debug signingConfig
+            // Stamp versionName, versionCode, deterministic JKS debug signingConfig, and androidx.core
             const gradlePath = "android/app/build.gradle";
             let gradle = fs.readFileSync(gradlePath, "utf-8");
             gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${process.env.APP_VERSION_CODE}`);
@@ -115,6 +124,7 @@ jobs:
                 "    signingConfigs {",
                 "        debug {",
                 "            storeFile file(\"debug.keystore\")",
+                "            storeType \"jks\"",
                 "            storePassword \"android\"",
                 "            keyAlias \"androiddebugkey\"",
                 "            keyPassword \"android\"",
@@ -122,6 +132,16 @@ jobs:
                 "    }",
               ].join("\n");
               gradle = gradle.replace(/android\s*\{/, `android {\n${debugSigningBlock}`);
+              gradle = gradle.replace(
+                /buildTypes\s*\{/,
+                "buildTypes {\n        debug {\n            signingConfig signingConfigs.debug\n        }"
+              );
+            }
+            if (!gradle.includes("androidx.core:core:")) {
+              gradle = gradle.replace(
+                /dependencies\s*\{/,
+                "dependencies {\n    implementation \"androidx.core:core:$androidxCoreVersion\""
+              );
             }
             fs.writeFileSync(gradlePath, gradle, "utf-8");
           '
@@ -140,7 +160,7 @@ jobs:
           chmod +x gradlew
           if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
             echo "$KEYSTORE_B64" | base64 --decode > app/release.keystore
-            ./gradlew assembleRelease --no-daemon \
+            ./gradlew assembleRelease --no-daemon --stacktrace \
               -Pandroid.injected.signing.store.file="$PWD/app/release.keystore" \
               -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
               -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
@@ -149,7 +169,7 @@ jobs:
             OUT_APK="HandsMobile-v${{ steps.meta.outputs.version }}-b${{ steps.meta.outputs.version_code }}-release.apk"
             cp app/build/outputs/apk/release/app-release.apk "../$OUT_APK"
           else
-            ./gradlew assembleDebug --no-daemon
+            ./gradlew assembleDebug --no-daemon --stacktrace
             OUT_APK="HandsMobile-v${{ steps.meta.outputs.version }}-b${{ steps.meta.outputs.version_code }}-debug.apk"
             cp app/build/outputs/apk/debug/app-debug.apk "../$OUT_APK"
           fi
