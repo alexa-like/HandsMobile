@@ -96,6 +96,7 @@ jobs:
           cp android-template/LocalPreviewServer.java android/app/src/main/java/ai/handsmb/LocalPreviewServer.java
           cp android-template/BootstrapInstaller.java android/app/src/main/java/ai/handsmb/BootstrapInstaller.java
           cp android-template/LocalShellPlugin.java android/app/src/main/java/ai/handsmb/LocalShellPlugin.java
+          cp android-template/NativeAuthPlugin.java android/app/src/main/java/ai/handsmb/NativeAuthPlugin.java
 
           node -e '
             const fs = require("fs");
@@ -125,6 +126,17 @@ jobs:
                 "<application",
                 "<application\n        android:extractNativeLibs=\"true\""
               );
+            }
+            if (!xml.includes("android:scheme=\"handsmobile\"")) {
+              const authFilter = [
+                "            <intent-filter>",
+                "                <action android:name=\"android.intent.action.VIEW\" />",
+                "                <category android:name=\"android.intent.category.DEFAULT\" />",
+                "                <category android:name=\"android.intent.category.BROWSABLE\" />",
+                "                <data android:scheme=\"handsmobile\" android:host=\"auth-callback\" />",
+                "            </intent-filter>",
+              ].join("\n");
+              xml = xml.replace("</activity>", `${authFilter}\n        </activity>`);
             }
             fs.writeFileSync(manifestPath, xml, "utf-8");
 

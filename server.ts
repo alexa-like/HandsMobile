@@ -244,6 +244,7 @@ async function createServer() {
       primaryModel: cfConfig?.primaryModel ?? DEFAULT_CF_PRIMARY_MODEL,
       fallbackModel: cfConfig?.fallbackModel ?? DEFAULT_CF_FALLBACK_MODEL,
       githubRepo: detectServerGithubRepo(),
+      apkAuthSupported: true,
       mode: process.env.NODE_ENV === 'production' ? 'production-backend' : 'development',
     });
   });
@@ -1357,6 +1358,9 @@ async function createServer() {
     app.get('/', renderBackendStatusPage);
     app.use(express.static(distDir));
     app.get('/app*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+    app.get('/apk-auth*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
     app.get('*', (_req, res) => {
