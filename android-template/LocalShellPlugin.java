@@ -38,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 @CapacitorPlugin(name = "LocalShell")
@@ -1029,8 +1030,14 @@ public class LocalShellPlugin extends Plugin {
 
     private void saveProjectsMeta(Context ctx, JSONArray list) throws IOException {
         File metaFile = new File(ensureProjectsRoot(ctx), PROJECTS_META_FILE);
+        String json;
+        try {
+            json = list.toString(2);
+        } catch (JSONException e) {
+            json = list.toString();
+        }
         try (FileOutputStream fos = new FileOutputStream(metaFile, false)) {
-            fos.write(list.toString(2).getBytes(StandardCharsets.UTF_8));
+            fos.write(json.getBytes(StandardCharsets.UTF_8));
         }
     }
 
