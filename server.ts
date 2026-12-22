@@ -29,6 +29,13 @@ import {
   resolveBuildEntry,
 } from './src/lib/workspaceBuilder.ts';
 import {
+  getProjectScreenshotDir,
+  inspectProjectInBrowser,
+  normalizeInspectActions,
+  resolveSafeScreenshotPath,
+  sanitizePreviewSubPath,
+} from './src/lib/browserInspector.ts';
+import {
   DEFAULT_CF_FALLBACK_MODEL,
   DEFAULT_CF_PRIMARY_MODEL,
   getCloudflareConfig,
@@ -493,7 +500,55 @@ async function createServer() {
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+    const shotDir = getProjectScreenshotDir(projectId);
+    if (fs.existsSync(shotDir)) {
+      fs.rmSync(shotDir, { recursive: true, force: true });
+    }
     res.json({ ok: true });
+  });
+
+  // Serve real headless browser inspection screenshots safely (no directory traversal, strict PNG)
+  app.get('/api/projects/:projectId/screenshots/:filename', (req, res) => {
+    const { projectId, filename } = req.params;
+    const resolved = resolveSafeScreenshotPath(projectId, filename);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Screenshot not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(resolved);
+  });
+
+  // Run a live headless browser check on both desktop (1280x800) and mobile (390x844) viewports
+  app.post('/api/projects/:projectId/inspect', async (req, res) => {
+    const { projectId } = req.params;
+    if (!isValidProjectId(projectId)) {
+      res.status(400).json({ error: 'Invalid project ID.' });
+      return;
+    }
+    try {
+      const rawViewport = req.body?.viewport;
+      const viewport =
+        rawViewport === 'desktop' || rawViewport === 'mobile' || rawViewport === 'both'
+          ? rawViewport
+          : 'both';
+      const subPath = sanitizePreviewSubPath(req.body?.path);
+      const actions = normalizeInspectActions(req.body?.actions);
+      const fullPage = Boolean(req.body?.fullPage);
+      const result = await inspectProjectInBrowser({
+        projectId,
+        port: PORT,
+        subPath,
+        viewport,
+        actions,
+        fullPage,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Browser inspection failed.' });
+    }
   });
 
   // Upload files or images into the project workspace
@@ -781,7 +836,8 @@ async function createServer() {
         },
         controller.signal,
         reasoningMode,
-        Array.isArray(req.body?.previewErrors) ? req.body.previewErrors.slice(0, 8) : undefined
+        Array.isArray(req.body?.previewErrors) ? req.body.previewErrors.slice(0, 8) : undefined,
+        PORT
       );
 
       if (result.filesChanged) {

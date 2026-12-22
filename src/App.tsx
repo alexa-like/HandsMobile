@@ -2,10 +2,18 @@ import JSZip from 'jszip';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { AgentChatPane } from './components/AgentChatPane';
 import { AgentHeader } from './components/AgentHeader';
+import { CloudSyncModal } from './components/CloudSyncModal';
+import { useFirebaseAuth } from './components/FirebaseProvider';
 import { FileSidebar } from './components/FileSidebar';
 import { OpenHandsConnection, OpenHandsModal } from './components/OpenHandsModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { WorkspacePane } from './components/WorkspacePane';
+import {
+  pullProjectFromCloud,
+  pushProjectDeltaToCloud,
+  type CloudProjectRecord,
+} from './lib/cloudSync';
+import { formatBytesCompact, shouldSyncFile } from './lib/cloudSyncHelpers';
 import {
   type ApkUpdateProgressEvent,
   AppSettings,
@@ -255,6 +263,19 @@ export default function App() {
   const [snapshotIdsByProject, setSnapshotIdsByProject] = useState<Record<string, string[]>>({});
   const [undoingSnapshotId, setUndoingSnapshotId] = useState<string | null>(null);
   const agentAbortRef = useRef<AbortController | null>(null);
+
+  const { user: cloudUser } = useFirebaseAuth();
+  const [showCloudModal, setShowCloudModal] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [lastCloudSyncSummary, setLastCloudSyncSummary] = useState<string | null>(null);
+  const [autoCloudSync, setAutoCloudSync] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('handsmobile.autoCloudSync') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const wasAgentRunningRef = useRef(false);
 
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
@@ -1857,6 +1878,167 @@ export default function App() {
     agentAbortRef.current?.abort();
   }
 
+  const handleSyncActiveProjectToCloud = useCallback(
+    async (notify = false) => {
+      if (!cloudUser || !activeProjectId || openHands) return;
+      const projMeta = projects.find((p) => p.id === activeProjectId);
+      const projectName = projMeta?.name ?? 'Workspace';
+      setCloudSyncing(true);
+      try {
+        const candidateFiles = files.filter((f) => shouldSyncFile(f.path, f.size));
+        const loaded: Array<{ path: string; content: string }> = [];
+        for (const f of candidateFiles.slice(0, 120)) {
+          try {
+            let content = '';
+            if (localShellActive) {
+              const fileRes = await localShellReadFile(f.path, activeProjectId);
+              content = fileRes.content;
+            } else if (prootConnection) {
+              const fileRes = await prootReadFile(prootConnection, f.path);
+              content = fileRes.content;
+            } else {
+              const res = await fetch(
+                resolveApiUrl(
+                  appSettings.backendUrl,
+                  `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(f.path)}`
+                )
+              );
+              if (!res.ok) continue;
+              const data = (await res.json()) as { content?: string };
+              content = typeof data.content === 'string' ? data.content : '';
+            }
+            loaded.push({ path: f.path, content });
+          } catch {
+            // skip unreadable file
+          }
+        }
+        const summary = await pushProjectDeltaToCloud({
+          uid: cloudUser.uid,
+          projectId: activeProjectId,
+          projectName,
+          files: loaded,
+          messages: messagesByProject[activeProjectId] ?? [],
+        });
+        const label =
+          summary.uploadedFiles === 0 && summary.deletedFiles === 0 && summary.syncedMessages === 0
+            ? `Up to date · 0 B sent (${summary.skippedFiles} cached)`
+            : `Synced ${summary.uploadedFiles} file${summary.uploadedFiles === 1 ? '' : 's'} (${formatBytesCompact(summary.uploadedBytes)}) · skipped ${summary.skippedFiles} unchanged`;
+        setLastCloudSyncSummary(label);
+        if (notify) showToast(label);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Cloud sync failed.';
+        setLastCloudSyncSummary(null);
+        if (notify) showToast(msg.length > 140 ? 'Cloud sync failed. Check sign-in status.' : msg);
+      } finally {
+        setCloudSyncing(false);
+      }
+    },
+    [
+      cloudUser,
+      activeProjectId,
+      openHands,
+      projects,
+      files,
+      localShellActive,
+      prootConnection,
+      appSettings.backendUrl,
+      messagesByProject,
+      showToast,
+    ]
+  );
+
+  const handleOpenCloudProject = useCallback(
+    async (cloudProject: CloudProjectRecord) => {
+      if (!cloudUser) return;
+      try {
+        const pulled = await pullProjectFromCloud(cloudUser.uid, cloudProject.id);
+        let targetId = '';
+        if (localShellActive) {
+          const created = await localShellCreateProject(pulled.project.name);
+          targetId = created.id;
+          for (const f of pulled.files) {
+            await localShellWriteFile(f.path, f.content, targetId);
+          }
+          const list = await localShellListProjects();
+          setProjects(list);
+        } else if (prootConnection) {
+          for (const f of pulled.files) {
+            await prootWriteFile(prootConnection, f.path, f.content);
+          }
+          targetId = activeProjectId;
+        } else {
+          const createRes = await fetch(resolveApiUrl(appSettings.backendUrl, '/api/projects'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: pulled.project.name }),
+          });
+          if (!createRes.ok) throw new Error('Could not create local workspace.');
+          const created = (await createRes.json()) as { project: ProjectSummary };
+          targetId = created.project.id;
+          for (const f of pulled.files) {
+            await fetch(
+              resolveApiUrl(
+                appSettings.backendUrl,
+                `/api/projects/${encodeURIComponent(targetId)}/file`
+              ),
+              {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: f.path, content: f.content }),
+              }
+            );
+          }
+          await loadProjects(null);
+          setActiveProjectId(targetId);
+        }
+
+        if (pulled.messages.length > 0 && targetId) {
+          setMessagesByProject((prev) => ({
+            ...prev,
+            [targetId]: pulled.messages.map((m, idx) => ({
+              id: `cloud-${idx}-${makeId()}`,
+              role: m.role,
+              content: m.content,
+              timestamp: m.timestampLabel || nowLabel(),
+            })),
+          }));
+        }
+        if (targetId) {
+          setActiveProjectId(targetId);
+          setSelectedPath(null);
+          setPreviewErrors([]);
+          await loadFiles(targetId);
+          setPreviewVersion((v) => v + 1);
+        }
+        showToast(`Opened "${pulled.project.name}" (${pulled.files.length} source files)`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not open cloud project.');
+      }
+    },
+    [
+      cloudUser,
+      localShellActive,
+      prootConnection,
+      activeProjectId,
+      appSettings.backendUrl,
+      loadProjects,
+      loadFiles,
+      showToast,
+    ]
+  );
+
+  // Auto-sync only changed source files once an agent turn finishes
+  useEffect(() => {
+    if (wasAgentRunningRef.current && !agentRunning && cloudUser && autoCloudSync && !openHands) {
+      const timer = window.setTimeout(() => {
+        void handleSyncActiveProjectToCloud(false);
+      }, 1200);
+      wasAgentRunningRef.current = agentRunning;
+      return () => window.clearTimeout(timer);
+    }
+    wasAgentRunningRef.current = agentRunning;
+  }, [agentRunning, cloudUser, autoCloudSync, openHands, handleSyncActiveProjectToCloud]);
+
   async function handleUndoSnapshot(snapshotId: string) {
     if (!activeProjectId || openHands) return;
     setUndoingSnapshotId(snapshotId);
@@ -2061,6 +2243,10 @@ export default function App() {
           setSettingsInitialTab('updates');
           setShowSettingsModal(true);
         }}
+        cloudUserEmail={cloudUser?.email ?? null}
+        cloudUserPhoto={cloudUser?.photoURL ?? null}
+        cloudSyncing={cloudSyncing}
+        onOpenCloudSync={() => setShowCloudModal(true)}
       />
 
       {showUpdateBanner && (
@@ -2282,6 +2468,27 @@ export default function App() {
           void loadProjects(null);
           showToast('Switched back to built-in workspace');
         }}
+      />
+
+      <CloudSyncModal
+        open={showCloudModal}
+        onClose={() => setShowCloudModal(false)}
+        activeProjectName={projects.find((p) => p.id === activeProjectId)?.name ?? ''}
+        activeFileCount={files.filter((f) => shouldSyncFile(f.path, f.size)).length}
+        autoSyncEnabled={autoCloudSync}
+        onToggleAutoSync={(enabled) => {
+          setAutoCloudSync(enabled);
+          try {
+            window.localStorage.setItem('handsmobile.autoCloudSync', enabled ? 'true' : 'false');
+          } catch {
+            // ignore
+          }
+        }}
+        syncing={cloudSyncing}
+        lastSyncSummary={lastCloudSyncSummary}
+        onSyncActiveProject={() => handleSyncActiveProjectToCloud(true)}
+        onOpenCloudProject={handleOpenCloudProject}
+        onToast={showToast}
       />
 
       <SettingsModal

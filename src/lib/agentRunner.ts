@@ -10,7 +10,7 @@ import {
   writeWorkspaceFile,
 } from './workspaceSandbox.ts';
 import { fetchWebPage, searchFreeWeb, type SearchSourceFilter } from './freeWebSearch.ts';
-import type { AgentFileChange, AgentPlanItem, AgentToolStep, WebSource } from '../types/agent.ts';
+import type { AgentFileChange, AgentPlanItem, AgentToolStep, BrowserScreenshotInfo, WebSource } from '../types/agent.ts';
 import {
   LoopDetector,
   applyAtomicEdits,
@@ -33,6 +33,10 @@ import {
   detectProjectStack,
   runWorkspaceDiagnostics,
 } from './workspaceBuilder.ts';
+import {
+  inspectProjectInBrowser,
+  normalizeInspectActions,
+} from './browserInspector.ts';
 import {
   callCloudflareWorkersAi,
   type AgentToolDeclaration,
@@ -85,6 +89,7 @@ Available tools:
 - check_diagnostics: run real syntax checks across ALL workspace files (JS/TS/TSX/JSX/Vue via esbuild, Python via py_compile, JSON, and inline HTML <script> tags).
 - run_command: execute safe single commands inside the workspace (ls, cat, head, tail, wc, grep, find, mkdir, touch, rm, cp, mv, node, echo, pwd). Use "node --check <file>" or "node <script>" to test JS logic. No shell chaining (&&, |, ;).
 - check_preview: build (when applicable), run diagnostics, and verify the preview entry (dist/, build/, out/, public/, index.html, or project overview card for backend/CLI projects).
+- inspect_browser: open the live built preview inside a real headless Chromium browser at desktop (1280x800) AND mobile (390x844) viewports. Captures real screenshots shown to the user, checks blank-screen rendering, horizontal overflow (plus overflowing selectors), broken images, console errors, failed network requests, visible text/headings/controls, and can click buttons or fill inputs to verify interactivity!
 - web_search: free web search across DuckDuckGo Web, MDN Web Docs, StackOverflow, and GitHub repositories.
 - read_webpage: fetch and read readable text from a public http/https documentation or article URL.
 
@@ -104,12 +109,12 @@ Framework & stack selection (choose the genuinely BEST tool for EACH request):
 Autonomous workflow rules:
 1. For multi-step builds, call update_plan FIRST with concrete milestones and update statuses as you work.
 2. When editing existing code, inspect with list_files / search_text / file_outline / read_file_range first; prefer apply_edits for targeted edits.
-3. Build modular, clean, well-styled files suited to the chosen framework.
+3. Build modular, clean, well-styled, responsive files suited to the chosen framework (must look clean on both mobile 390px and desktop 1280px).
 4. ALWAYS verify before finishing:
-   - For web apps: call build_project (if bundled) AND check_preview; fix every error until ok: true.
+   - For web apps: call build_project (if bundled), check_preview, AND inspect_browser (viewport: "both") to actually see the live app on desktop & mobile. Click/fill key controls via inspect_browser actions when testing interactivity. Fix every blank screen, horizontal overflow, broken image, failed request, or console error and re-inspect until ok: true.
    - For Python/Node/Go/Rust/CLI projects: call check_diagnostics (and run_command "node <test>" when applicable); fix every error.
 5. Save chosen stack, buildCommand, runCommand, and conventions with update_memory.
-6. Keep your final reply concise and clear: name the stack you chose and why, what actually works, and how you verified it.`;
+6. Keep your final reply concise and clear: name the stack you chose and why, what actually works, and confirm your desktop & mobile browser check results.`;
 
 const AGENT_TOOLS: AgentToolDeclaration[] = [
   {
@@ -213,6 +218,44 @@ const AGENT_TOOLS: AgentToolDeclaration[] = [
     parameters: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'inspect_browser',
+    description:
+      'Open the live built project preview in a real headless Chromium browser at desktop (1280x800) and/or mobile (390x844) viewports. Captures real PNG screenshots shown to the user, reports visible text, headings, interactive elements, horizontal overflow, overflowing selectors, broken images, console errors, and failed requests, and can optionally click or fill controls to test interactivity.',
+    parameters: {
+      type: 'object',
+      properties: {
+        viewport: {
+          type: 'string',
+          enum: ['both', 'desktop', 'mobile'],
+          description: 'Which viewport(s) to inspect. Default "both" (desktop 1280x800 and mobile 390x844).',
+        },
+        path: {
+          type: 'string',
+          description: 'Optional relative route/path inside the preview, e.g. "/" or "about.html".',
+        },
+        full_page: {
+          type: 'boolean',
+          description: 'Capture full scrollable page screenshot instead of visible viewport only.',
+        },
+        actions: {
+          type: 'array',
+          description: 'Optional interactive steps to run before auditing/screenshotting (max 6).',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['click', 'fill', 'wait'] },
+              selector: { type: 'string', description: 'CSS selector to click or fill.' },
+              text: { type: 'string', description: 'Visible button text to click, or value to fill into input.' },
+              ms: { type: 'number', description: 'Wait duration in ms (50-3000).' },
+            },
+            required: ['type'],
+          },
+        },
+      },
     },
   },
   {
@@ -535,7 +578,8 @@ export async function runCodingAgent(
   callbacks: AgentStreamCallbacks,
   signal?: AbortSignal,
   reasoningMode?: 'auto' | 'fast' | 'deep',
-  previewErrors?: Array<{ message: string; source?: string; line?: number }>
+  previewErrors?: Array<{ message: string; source?: string; line?: number }>,
+  serverPort = Number(process.env.PORT) || 3000
 ): Promise<{
   text: string;
   sources: WebSource[];
@@ -677,6 +721,7 @@ export async function runCodingAgent(
       const startedAt = Date.now();
       let resultStr = '';
       let isError = false;
+      let stepScreenshots: BrowserScreenshotInfo[] | undefined;
 
       try {
         switch (call.name) {
@@ -794,6 +839,67 @@ export async function runCodingAgent(
             const parsed = JSON.parse(resultStr) as { ok?: boolean };
             isError = parsed.ok === false;
             callbacks.onFilesChanged();
+            break;
+          }
+          case 'inspect_browser': {
+            // Ensure bundled frameworks are compiled before opening live preview
+            const currentPaths = listWorkspaceFiles(workspaceDir).map((f) => f.path);
+            const stackInfo = detectProjectStack(currentPaths);
+            if (BUNDLED_STACKS.has(stackInfo.stack)) {
+              const built = await buildCloudWorkspace(workspaceDir);
+              if (!built.ok) {
+                isError = true;
+                resultStr = JSON.stringify({
+                  ok: false,
+                  reason: 'Build failed before browser inspection. Fix these build errors first.',
+                  build: built,
+                });
+                break;
+              }
+            }
+            const rawVp = asString(args.viewport);
+            const vp = rawVp === 'desktop' || rawVp === 'mobile' ? rawVp : 'both';
+            const inspection = await inspectProjectInBrowser({
+              projectId,
+              port: serverPort,
+              subPath: asString(args.path),
+              viewport: vp,
+              fullPage: Boolean(args.full_page),
+              actions: normalizeInspectActions(args.actions),
+            });
+            stepScreenshots = inspection.screenshots.length > 0 ? inspection.screenshots : undefined;
+            isError = !inspection.ok;
+            // Send compact structured report to LLM while keeping full PNGs displayed in chat UI
+            resultStr = JSON.stringify({
+              ok: inspection.ok,
+              summary: inspection.summary,
+              path: inspection.path,
+              durationMs: inspection.durationMs,
+              browserAvailable: inspection.browserAvailable,
+              viewports: inspection.viewports.map((v) => ({
+                viewport: v.viewport,
+                size: `${v.width}x${v.height}`,
+                title: v.title,
+                rootEmpty: v.rootEmpty,
+                hasHorizontalOverflow: v.hasHorizontalOverflow,
+                scrollWidth: v.scrollWidth,
+                innerWidth: v.innerWidth,
+                scrollHeight: v.scrollHeight,
+                overflowingElements: v.overflowingElements,
+                brokenImages: v.brokenImages,
+                missingLabelsCount: v.missingLabelsCount,
+                bodyBg: v.bodyBg,
+                bodyColor: v.bodyColor,
+                headings: v.headings,
+                interactiveElements: v.interactiveElements.slice(0, 14),
+                visibleText: v.visibleText.slice(0, 600),
+                consoleErrors: v.consoleErrors,
+                consoleWarnings: v.consoleWarnings,
+                failedRequests: v.failedRequests,
+                actionLog: v.actionLog,
+                issues: v.issues,
+              })),
+            });
             break;
           }
           case 'web_search': {
@@ -925,6 +1031,7 @@ export async function runCodingAgent(
         status: isError ? 'error' : 'done',
         result: resultStr.slice(0, 2000),
         durationMs,
+        ...(stepScreenshots ? { screenshots: stepScreenshots } : {}),
       });
 
       toolResultMessages.push({

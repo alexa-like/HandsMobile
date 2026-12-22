@@ -1,6 +1,8 @@
 import {
+  Cloud,
   Download,
   FolderOpen,
+  Loader2,
   MessageSquare,
   MonitorPlay,
   Pencil,
@@ -29,6 +31,10 @@ interface AgentHeaderProps {
   onOpenLinuxSettings: () => void;
   hasUpdate: boolean;
   onOpenSettings: () => void;
+  cloudUserEmail?: string | null;
+  cloudUserPhoto?: string | null;
+  cloudSyncing?: boolean;
+  onOpenCloudSync: () => void;
 }
 
 const MOBILE_TABS: { id: MobilePane; label: string; icon: typeof MessageSquare }[] = [
@@ -55,6 +61,10 @@ export function AgentHeader({
   onOpenLinuxSettings,
   hasUpdate,
   onOpenSettings,
+  cloudUserEmail,
+  cloudUserPhoto,
+  cloudSyncing,
+  onOpenCloudSync,
 }: AgentHeaderProps) {
   return (
     <>
@@ -149,6 +159,32 @@ export function AgentHeader({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenCloudSync}
+            aria-label={cloudUserEmail ? `Cloud sync account (${cloudUserEmail})` : 'Sign in for cloud sync'}
+            title={cloudUserEmail ? `Synced account: ${cloudUserEmail}` : 'Sign in to sync projects across devices'}
+            className={`inline-flex items-center justify-center gap-1.5 h-9 px-2.5 text-xs font-medium rounded-lg border transition-colors shrink-0 cursor-pointer ${
+              cloudUserEmail
+                ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534] hover:bg-[#DCFCE7]'
+                : 'bg-[#F6F7F9] border-[#E2E6EC] text-[#334155] hover:bg-[#E2E6EC] hover:text-[#0F172A]'
+            }`}
+          >
+            {cloudSyncing ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+            ) : cloudUserPhoto ? (
+              <img
+                src={cloudUserPhoto}
+                alt=""
+                className="w-4 h-4 rounded-full border border-[#BBF7D0] shrink-0"
+              />
+            ) : (
+              <Cloud className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="hidden md:inline">
+              {cloudSyncing ? 'Syncing' : cloudUserEmail ? 'Synced' : 'Sign in'}
+            </span>
+          </button>
           <button
             type="button"
             onClick={onOpenSettings}

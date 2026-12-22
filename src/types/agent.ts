@@ -15,6 +15,15 @@ export interface WorkspaceFileEntry {
   updatedAt: string;
 }
 
+export interface BrowserScreenshotInfo {
+  viewport: 'desktop' | 'mobile';
+  width: number;
+  height: number;
+  url: string;
+  hasHorizontalOverflow?: boolean;
+  issueCount?: number;
+}
+
 export interface AgentToolStep {
   id: string;
   name: string;
@@ -22,6 +31,7 @@ export interface AgentToolStep {
   result?: string;
   status: 'running' | 'done' | 'error';
   durationMs?: number;
+  screenshots?: BrowserScreenshotInfo[];
 }
 
 export interface WebSource {

@@ -9,13 +9,16 @@ import {
   FileDiff,
   ListChecks,
   Loader2,
+  Monitor,
   Play,
   Send,
   ShieldCheck,
   ShieldOff,
+  Smartphone,
   Square,
   Trash2,
   Undo2,
+  X,
 } from 'lucide-react';
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -66,6 +69,11 @@ const REASONING_OPTIONS: Array<{ value: ReasoningMode; label: string }> = [
 
 function summarizeToolArgs(step: AgentToolStep): string {
   const args = step.args || {};
+  if (step.name === 'inspect_browser') {
+    const vp = typeof args.viewport === 'string' ? args.viewport : 'both';
+    const sub = typeof args.path === 'string' && args.path.trim() ? ` ${args.path.trim()}` : '';
+    return `${vp === 'both' ? 'desktop + mobile' : vp}${sub}`;
+  }
   if (typeof args.path === 'string') return args.path;
   if (typeof args.from === 'string' && typeof args.to === 'string') return `${args.from} → ${args.to}`;
   if (typeof args.command === 'string') return args.command;
@@ -77,6 +85,10 @@ function summarizeToolArgs(step: AgentToolStep): string {
 
 function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
+}
+
+function isSafeScreenshotUrl(url: string): boolean {
+  return /^\/api\/projects\/[a-zA-Z0-9_-]+\/screenshots\/[a-zA-Z0-9._-]+\.png$/i.test(url.trim());
 }
 
 function ChangesSummaryCard({ changes }: { changes: AgentFileChange[] }) {
@@ -198,7 +210,12 @@ function PlanChecklistCard({
 
 function ToolStepCard({ step }: { step: AgentToolStep }) {
   const [expanded, setExpanded] = useState(false);
+  const [zoomedShot, setZoomedShot] = useState<{
+    url: string;
+    label: string;
+  } | null>(null);
   const argLabel = summarizeToolArgs(step);
+  const safeShots = (step.screenshots ?? []).filter((s) => isSafeScreenshotUrl(s.url));
 
   return (
     <div className="border border-[#E2E6EC] rounded-lg bg-[#F6F7F9] overflow-hidden">
@@ -232,6 +249,89 @@ function ToolStepCard({ step }: { step: AgentToolStep }) {
           )}
         </div>
       </button>
+
+      {safeShots.length > 0 && (
+        <div className="border-t border-[#E2E6EC] bg-white p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {safeShots.map((shot) => {
+            const label = `${shot.viewport === 'mobile' ? 'Mobile' : 'Desktop'} ${shot.width}×${shot.height}`;
+            const hasIssues = Boolean(shot.issueCount && shot.issueCount > 0);
+            return (
+              <button
+                key={`${shot.viewport}-${shot.url}`}
+                type="button"
+                onClick={() => setZoomedShot({ url: shot.url, label })}
+                className="group text-left rounded-lg border border-[#E2E6EC] hover:border-[#93C5FD] bg-[#F8FAFC] overflow-hidden transition-colors cursor-pointer"
+              >
+                <div className="px-2 py-1.5 flex items-center justify-between gap-2 border-b border-[#E2E6EC] bg-white">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#0F172A]">
+                    {shot.viewport === 'mobile' ? (
+                      <Smartphone className="w-3 h-3 text-[#475569]" aria-hidden="true" />
+                    ) : (
+                      <Monitor className="w-3 h-3 text-[#475569]" aria-hidden="true" />
+                    )}
+                    {label}
+                  </span>
+                  <span
+                    className={`text-[10px] font-medium ${
+                      hasIssues ? 'text-[#B91C1C]' : 'text-[#15803D]'
+                    }`}
+                  >
+                    {shot.hasHorizontalOverflow
+                      ? 'Overflow'
+                      : hasIssues
+                        ? `${shot.issueCount} issue${shot.issueCount === 1 ? '' : 's'}`
+                        : 'Clean'}
+                  </span>
+                </div>
+                <div className="aspect-[16/10] bg-[#F1F5F9] overflow-hidden flex items-start justify-center">
+                  <img
+                    src={shot.url}
+                    alt={`${label} live preview capture`}
+                    loading="lazy"
+                    className={`${
+                      shot.viewport === 'mobile' ? 'h-full w-auto max-w-full object-contain' : 'w-full h-full object-cover object-top'
+                    } group-hover:scale-[1.02] transition-transform`}
+                  />
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {zoomedShot && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoomedShot.label}
+          className="fixed inset-0 z-50 bg-[#0F172A]/80 p-4 flex items-center justify-center"
+          onClick={() => setZoomedShot(null)}
+        >
+          <div
+            className="max-w-5xl w-full max-h-[92vh] bg-white rounded-xl border border-[#E2E6EC] overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-2.5 border-b border-[#E2E6EC] flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#0F172A]">{zoomedShot.label}</span>
+              <button
+                type="button"
+                onClick={() => setZoomedShot(null)}
+                aria-label="Close screenshot"
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-4 bg-[#F6F7F9] flex items-start justify-center">
+              <img
+                src={zoomedShot.url}
+                alt={zoomedShot.label}
+                className="max-w-full h-auto rounded-lg border border-[#E2E6EC] bg-white"
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {expanded && (
         <div className="border-t border-[#E2E6EC] bg-white p-2.5 space-y-2 text-[11px] font-mono">
@@ -402,7 +502,7 @@ export function AgentChatPane({
                 What should I build?
               </h1>
               <p className="mt-1 text-xs leading-relaxed text-[#475569]">
-                I pick the best stack for your goal, search and outline code, make atomic edits, track plans and memory, auto-check live preview errors, and run background services in Phone Linux. Type <span className="font-mono">@</span> to mention a file.
+                I pick the best stack for your goal, edit code atomically, verify builds, and inspect what I built live on both desktop and mobile in a real browser. Type <span className="font-mono">@</span> to mention a file.
               </p>
             </div>
 
