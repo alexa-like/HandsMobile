@@ -57,10 +57,13 @@ import type {
   NormalizedOpenHandsEvent,
 } from './lib/openhandsProxy';
 import {
+  AgentFileChange,
   AgentPlanItem,
   AgentToolStep,
+  AutonomyMode,
   ChatMessage,
   MobilePane,
+  PendingCommandApproval,
   PreviewErrorEvent,
   ProjectSummary,
   TerminalEntry,
@@ -226,6 +229,17 @@ export default function App() {
   const [liveSteps, setLiveSteps] = useState<AgentToolStep[]>([]);
   const [livePlan, setLivePlan] = useState<AgentPlanItem[]>([]);
   const [reasoningMode, setReasoningMode] = useState<'auto' | 'fast' | 'deep'>('auto');
+  const [autonomyMode, setAutonomyMode] = useState<AutonomyMode>(() => {
+    try {
+      return window.localStorage.getItem('handsmobile.autonomyMode') === 'full_auto'
+        ? 'full_auto'
+        : 'ask_risky';
+    } catch {
+      return 'ask_risky';
+    }
+  });
+  const [pendingApproval, setPendingApproval] = useState<PendingCommandApproval | null>(null);
+  const approvalResolverRef = useRef<((approved: boolean) => void) | null>(null);
   const [runningCommand, setRunningCommand] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
@@ -1311,6 +1325,12 @@ export default function App() {
           message: promptText,
           history: priorMessages.map((m) => ({ role: m.role, content: m.content })),
           reasoningMode,
+          autonomyMode,
+          previewErrors: previewErrors.map((e) => ({
+            message: e.message,
+            source: e.source,
+            line: e.line,
+          })),
           signal: controller.signal,
           callbacks: {
             onToolStart: (step) => {
@@ -1340,6 +1360,11 @@ export default function App() {
                 ],
               }));
             },
+            onRequestApproval: (req) =>
+              new Promise<boolean>((resolve) => {
+                approvalResolverRef.current = resolve;
+                setPendingApproval({ id: makeId(), command: req.command, reason: req.reason });
+              }),
           },
         });
 
@@ -1353,6 +1378,8 @@ export default function App() {
               content: result.text,
               toolSteps: [...collectedSteps],
               plan: latestPlan.length > 0 ? latestPlan : undefined,
+              changes: result.changes.length > 0 ? result.changes : undefined,
+              hitMaxRounds: result.hitMaxRounds || undefined,
               modelUsed: result.modelUsed,
               sources: result.sources,
               snapshotId: snapshotId ?? undefined,
@@ -1608,6 +1635,8 @@ export default function App() {
 
     const collectedSteps: AgentToolStep[] = [];
     let latestPlan: AgentPlanItem[] = [];
+    let finalChanges: AgentFileChange[] = [];
+    let finalHitMaxRounds = false;
     let finalText = '';
     let finalSources: WebSource[] = [];
     let finalModelUsed: string | undefined;
@@ -1628,6 +1657,11 @@ export default function App() {
           message: promptText,
           history: priorMessages.map((m) => ({ role: m.role, content: m.content })),
           reasoningMode,
+          previewErrors: previewErrors.map((e) => ({
+            message: e.message,
+            source: e.source,
+            line: e.line,
+          })),
         }),
       });
 
@@ -1703,6 +1737,8 @@ export default function App() {
             finalText = typeof payload.text === 'string' ? payload.text : '';
             finalSources = Array.isArray(payload.sources) ? (payload.sources as WebSource[]) : [];
             finalModelUsed = typeof payload.modelUsed === 'string' ? payload.modelUsed : undefined;
+            finalChanges = Array.isArray(payload.changes) ? (payload.changes as AgentFileChange[]) : [];
+            finalHitMaxRounds = Boolean(payload.hitMaxRounds);
           } else if (eventName === 'snapshot_created') {
             if (typeof payload.snapshotId === 'string') {
               createdSnapshotId = payload.snapshotId;
@@ -1757,6 +1793,8 @@ export default function App() {
               content: finalText || 'Done.',
               toolSteps: [...collectedSteps],
               plan: latestPlan.length > 0 ? latestPlan : undefined,
+              changes: finalChanges.length > 0 ? finalChanges : undefined,
+              hitMaxRounds: finalHitMaxRounds || undefined,
               modelUsed: finalModelUsed,
               sources: finalSources,
               timestamp: nowLabel(),
@@ -2144,10 +2182,36 @@ export default function App() {
             running={agentRunning}
             liveSteps={liveSteps}
             livePlan={livePlan}
+            workspaceFiles={files.map((f) => f.path)}
             reasoningMode={reasoningMode}
             onReasoningModeChange={setReasoningMode}
+            autonomyMode={autonomyMode}
+            onAutonomyModeChange={(next) => {
+              setAutonomyMode(next);
+              try {
+                window.localStorage.setItem('handsmobile.autonomyMode', next);
+              } catch {
+                // Ignore storage quota errors
+              }
+            }}
+            pendingApproval={pendingApproval}
+            onApproveCommand={() => {
+              approvalResolverRef.current?.(true);
+              approvalResolverRef.current = null;
+              setPendingApproval(null);
+            }}
+            onDenyCommand={() => {
+              approvalResolverRef.current?.(false);
+              approvalResolverRef.current = null;
+              setPendingApproval(null);
+            }}
             onSend={handleSendPrompt}
-            onStop={handleStopAgent}
+            onStop={() => {
+              approvalResolverRef.current?.(false);
+              approvalResolverRef.current = null;
+              setPendingApproval(null);
+              handleStopAgent();
+            }}
             onClearChat={() =>
               setMessagesByProject((prev) => ({ ...prev, [activeStateKey]: [] }))
             }

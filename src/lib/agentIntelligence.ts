@@ -267,26 +267,199 @@ export class LoopDetector {
   }
 }
 
-const DANGEROUS_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+export interface FileOutlineSymbol {
+  line: number;
+  kind: 'function' | 'class' | 'interface' | 'type' | 'export' | 'component' | 'selector' | 'def';
+  name: string;
+}
+
+export function extractFileOutline(filePath: string, content: string, maxSymbols = 80): FileOutlineSymbol[] {
+  const ext = filePath.toLowerCase().split('.').pop() || '';
+  const lines = content.split(/\r?\n/);
+  const symbols: FileOutlineSymbol[] = [];
+
+  for (let i = 0; i < lines.length && symbols.length < maxSymbols; i += 1) {
+    const line = lines[i];
+    const lineNo = i + 1;
+    let m: RegExpMatchArray | null = null;
+
+    if (ext === 'py') {
+      if ((m = line.match(/^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/))) {
+        symbols.push({ line: lineNo, kind: 'def', name: m[1] });
+      } else if ((m = line.match(/^\s*class\s+([A-Za-z_]\w*)/))) {
+        symbols.push({ line: lineNo, kind: 'class', name: m[1] });
+      }
+    } else if (ext === 'go') {
+      if ((m = line.match(/^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(/))) {
+        symbols.push({ line: lineNo, kind: 'function', name: m[1] });
+      } else if ((m = line.match(/^type\s+([A-Za-z_]\w*)/))) {
+        symbols.push({ line: lineNo, kind: 'type', name: m[1] });
+      }
+    } else if (ext === 'rs') {
+      if ((m = line.match(/^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)/))) {
+        symbols.push({ line: lineNo, kind: 'function', name: m[1] });
+      } else if ((m = line.match(/^\s*(?:pub\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)/))) {
+        symbols.push({ line: lineNo, kind: 'type', name: m[1] });
+      }
+    } else if (ext === 'css' || ext === 'scss') {
+      if ((m = line.match(/^([.#@][A-Za-z0-9_-][^{]{0,50})\{/))) {
+        symbols.push({ line: lineNo, kind: 'selector', name: m[1].trim() });
+      }
+    } else {
+      // JS / TS / JSX / TSX / Vue / Svelte / Java
+      if ((m = line.match(/^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/))) {
+        const isComponent = /^[A-Z]/.test(m[1]) && (ext === 'tsx' || ext === 'jsx');
+        symbols.push({ line: lineNo, kind: isComponent ? 'component' : 'function', name: m[1] });
+      } else if ((m = line.match(/^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/))) {
+        symbols.push({ line: lineNo, kind: 'class', name: m[1] });
+      } else if ((m = line.match(/^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)/))) {
+        symbols.push({ line: lineNo, kind: 'interface', name: m[1] });
+      } else if ((m = line.match(/^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*=/))) {
+        symbols.push({ line: lineNo, kind: 'type', name: m[1] });
+      } else if ((m = line.match(/^\s*export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=/))) {
+        symbols.push({ line: lineNo, kind: 'export', name: m[1] });
+      } else if ((m = line.match(/^\s*(?:public|private|protected)\s+(?:static\s+)?[A-Za-z0-9_<>,[\]]+\s+([A-Za-z_]\w*)\s*\(/))) {
+        symbols.push({ line: lineNo, kind: 'function', name: m[1] });
+      }
+    }
+  }
+  return symbols;
+}
+
+export function computeLineDiffStats(
+  before: string,
+  after: string,
+  maxPreviewLines = 14
+): { added: number; removed: number; preview: string } {
+  const a = before ? before.split(/\r?\n/) : [];
+  const b = after ? after.split(/\r?\n/) : [];
+
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
+    prefix += 1;
+  }
+
+  let aEnd = a.length - 1;
+  let bEnd = b.length - 1;
+  while (aEnd >= prefix && bEnd >= prefix && a[aEnd] === b[bEnd]) {
+    aEnd -= 1;
+    bEnd -= 1;
+  }
+
+  const removedLines = a.slice(prefix, aEnd + 1);
+  const addedLines = b.slice(prefix, bEnd + 1);
+
+  const previewParts: string[] = [];
+  if (removedLines.length > 0 || addedLines.length > 0) {
+    previewParts.push(`@@ line ${prefix + 1} @@`);
+    for (const line of removedLines.slice(0, Math.ceil(maxPreviewLines / 2))) {
+      previewParts.push(`- ${line.slice(0, 120)}`);
+    }
+    for (const line of addedLines.slice(0, Math.floor(maxPreviewLines / 2))) {
+      previewParts.push(`+ ${line.slice(0, 120)}`);
+    }
+  }
+
+  return {
+    added: addedLines.length,
+    removed: removedLines.length,
+    preview: previewParts.join('\n'),
+  };
+}
+
+export function compactConversationHistory(
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  keepRecent = 10
+): { summary: string; recentText: string } {
+  if (history.length <= keepRecent) {
+    const recentText = history
+      .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${String(m.content || '').slice(0, 1400)}`)
+      .join('\n\n');
+    return { summary: '', recentText };
+  }
+
+  const older = history.slice(0, history.length - keepRecent);
+  const recent = history.slice(-keepRecent);
+
+  const summaryLines: string[] = [];
+  for (const msg of older.slice(-16)) {
+    const snippet = String(msg.content || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+    if (!snippet) continue;
+    summaryLines.push(`- ${msg.role === 'user' ? 'User' : 'Agent'}: ${snippet}`);
+  }
+
+  const recentText = recent
+    .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${String(m.content || '').slice(0, 1400)}`)
+    .join('\n\n');
+
+  return {
+    summary: summaryLines.join('\n'),
+    recentText,
+  };
+}
+
+export function formatPreviewErrorsForPrompt(
+  errors: Array<{ message: string; source?: string; line?: number }> | undefined
+): string {
+  if (!Array.isArray(errors) || errors.length === 0) return '';
+  return errors
+    .slice(0, 6)
+    .map((e, i) => {
+      const loc = [e.source, typeof e.line === 'number' ? `line ${e.line}` : '']
+        .filter(Boolean)
+        .join(':');
+      return `${i + 1}. ${String(e.message || '').slice(0, 240)}${loc ? ` (${loc})` : ''}`;
+    })
+    .join('\n');
+}
+
+const HARD_BLOCK_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
     pattern: /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)\s+(\/\*?|\/|~\/?|\*|\$HOME\/?)(?=\s|$|[;|&])/,
     reason: 'Recursive forced deletion outside a specific subfolder',
   },
-  { pattern: /\bgit\s+push\b[^\n]*(--force|-f)\b/, reason: 'Force-pushing overwrites remote Git history' },
-  { pattern: /\bgit\s+reset\s+--hard\b/, reason: 'Hard reset discards uncommitted local changes' },
-  { pattern: /\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d/, reason: 'Force-clean deletes untracked files and folders' },
   { pattern: /\b(mkfs|dd\s+if=|chmod\s+-R\s+777\s+\/)/, reason: 'Potentially destructive system-level command' },
   { pattern: /\b(apt|apt-get|pkg)\s+(remove|purge)\s+(bash|coreutils|dpkg|apt|libc)\b/, reason: 'Removing core Linux runtime packages can break Phone Linux' },
 ];
 
-export function assessCommandRisk(command: string): { dangerous: boolean; reason: string | null } {
+const APPROVAL_REQUIRED_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+  { pattern: /\bgit\s+push\b[^\n]*(--force|-f)\b/, reason: 'Force-pushing overwrites remote Git history' },
+  { pattern: /\bgit\s+reset\s+--hard\b/, reason: 'Hard reset discards uncommitted local changes' },
+  { pattern: /\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d/, reason: 'Force-clean deletes untracked files and folders' },
+  { pattern: /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)\s+\S+/, reason: 'Recursively force-deletes files or folders' },
+  { pattern: /\b(npm|yarn|pnpm|pip3?)\s+uninstall\b/, reason: 'Uninstalls project packages' },
+  { pattern: /\b(apt|apt-get|pkg)\s+(remove|purge)\b/, reason: 'Removes installed Linux packages' },
+];
+
+export function evaluateCommandApproval(
+  command: string,
+  autonomyMode: 'ask_risky' | 'full_auto' = 'ask_risky'
+): { decision: 'allow' | 'ask' | 'block'; reason: string | null } {
   const trimmed = command.trim();
-  for (const rule of DANGEROUS_COMMAND_PATTERNS) {
+  for (const rule of HARD_BLOCK_PATTERNS) {
     if (rule.pattern.test(trimmed)) {
-      return { dangerous: true, reason: rule.reason };
+      return { decision: 'block', reason: rule.reason };
     }
   }
-  return { dangerous: false, reason: null };
+  if (autonomyMode === 'ask_risky') {
+    for (const rule of APPROVAL_REQUIRED_PATTERNS) {
+      if (rule.pattern.test(trimmed)) {
+        return { decision: 'ask', reason: rule.reason };
+      }
+    }
+  }
+  return { decision: 'allow', reason: null };
+}
+
+export function assessCommandRisk(command: string): { dangerous: boolean; reason: string | null } {
+  const check = evaluateCommandApproval(command, 'ask_risky');
+  return {
+    dangerous: check.decision !== 'allow',
+    reason: check.reason,
+  };
 }
 
 function resolveDeepModel(): string {

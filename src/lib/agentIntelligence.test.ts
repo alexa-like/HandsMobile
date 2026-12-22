@@ -6,7 +6,12 @@ import {
   SMART_AGENT_MODEL,
   applyAtomicEdits,
   assessCommandRisk,
+  compactConversationHistory,
+  computeLineDiffStats,
+  evaluateCommandApproval,
+  extractFileOutline,
   formatMemoryForPrompt,
+  formatPreviewErrorsForPrompt,
   mergeProjectMemory,
   normalizePlanSteps,
   parseProjectMemory,
@@ -113,4 +118,58 @@ test('selectAgentModel routes simple turns to fast model and complex/stuck turns
   );
   assert.equal(selectAgentModel({ message: 'tiny fix', stuckCount: 1 }), SMART_AGENT_MODEL);
   assert.equal(selectAgentModel({ message: 'tiny fix', round: 7 }), SMART_AGENT_MODEL);
+});
+
+test('extractFileOutline finds JS/TS and Python symbols with line numbers', () => {
+  const tsSymbols = extractFileOutline(
+    'App.tsx',
+    'export interface User { id: string }\nexport function Dashboard() {}\nclass Store {}\nexport const VERSION = 1;'
+  );
+  assert.deepEqual(
+    tsSymbols.map((s) => `${s.kind}:${s.name}@${s.line}`),
+    ['interface:User@1', 'component:Dashboard@2', 'class:Store@3', 'export:VERSION@4']
+  );
+
+  const pySymbols = extractFileOutline('main.py', 'class App:\n    pass\nasync def run():\n    pass');
+  assert.deepEqual(
+    pySymbols.map((s) => `${s.kind}:${s.name}@${s.line}`),
+    ['class:App@1', 'def:run@3']
+  );
+});
+
+test('computeLineDiffStats counts changed lines and emits compact preview', () => {
+  const diff = computeLineDiffStats('a\nb\nc\nd', 'a\nB\nC\nc\nd');
+  assert.equal(diff.removed, 1);
+  assert.equal(diff.added, 2);
+  assert.ok(diff.preview.includes('@@ line 2 @@'));
+  assert.ok(diff.preview.includes('- b'));
+  assert.ok(diff.preview.includes('+ B'));
+});
+
+test('compactConversationHistory summarizes older messages and preserves recent ones', () => {
+  const history = Array.from({ length: 14 }, (_, i) => ({
+    role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    content: `message ${i + 1}`,
+  }));
+  const compacted = compactConversationHistory(history, 10);
+  assert.ok(compacted.summary.includes('message 1'));
+  assert.ok(compacted.summary.includes('message 4'));
+  assert.ok(!compacted.recentText.includes('message 1\n'));
+  assert.ok(compacted.recentText.includes('message 14'));
+});
+
+test('formatPreviewErrorsForPrompt formats error list cleanly', () => {
+  const out = formatPreviewErrorsForPrompt([
+    { message: 'TypeError: x is not a function', source: 'app.js', line: 12 },
+  ]);
+  assert.ok(out.includes('TypeError: x is not a function'));
+  assert.ok(out.includes('app.js:line 12'));
+  assert.equal(formatPreviewErrorsForPrompt([]), '');
+});
+
+test('evaluateCommandApproval blocks catastrophic, asks risky in ask_risky mode, allows in full_auto', () => {
+  assert.equal(evaluateCommandApproval('rm -rf /', 'full_auto').decision, 'block');
+  assert.equal(evaluateCommandApproval('git reset --hard HEAD~1', 'ask_risky').decision, 'ask');
+  assert.equal(evaluateCommandApproval('git reset --hard HEAD~1', 'full_auto').decision, 'allow');
+  assert.equal(evaluateCommandApproval('npm test', 'ask_risky').decision, 'allow');
 });

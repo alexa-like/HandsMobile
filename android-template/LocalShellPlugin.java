@@ -209,8 +209,7 @@ public class LocalShellPlugin extends Plugin {
 
                 synchronized (metaLock) {
                     JSONArray list = loadProjectsMeta(ctx);
-                    File projectDir = ensureProjectDir(ctx, slug);
-                    seedStarterIfEmpty(projectDir, name);
+                    ensureProjectDir(ctx, slug);
 
                     JSONObject meta = new JSONObject();
                     meta.put("id", slug);
@@ -1013,8 +1012,7 @@ public class LocalShellPlugin extends Plugin {
             }
             JSONArray list = new JSONArray();
             try {
-                File starterDir = ensureProjectDir(ctx, DEFAULT_PROJECT_ID);
-                seedStarterIfEmpty(starterDir, "My First App");
+                ensureProjectDir(ctx, DEFAULT_PROJECT_ID);
                 String now = nowIso();
                 JSONObject starter = new JSONObject();
                 starter.put("id", DEFAULT_PROJECT_ID);
@@ -1050,28 +1048,6 @@ public class LocalShellPlugin extends Plugin {
                 }
             }
         } catch (Throwable ignored) {
-        }
-    }
-
-    private static void seedStarterIfEmpty(File dir, String projectName) {
-        String[] children = dir.list();
-        if (children != null && children.length > 0) return;
-        File indexHtml = new File(dir, "index.html");
-        String safeTitle = projectName.replace("<", "&lt;").replace(">", "&gt;");
-        String starter =
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n"
-                + "  <meta charset=\"UTF-8\" />\n"
-                + "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n"
-                + "  <title>" + safeTitle + "</title>\n"
-                + "  <style>body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f6f7f9;color:#0f172a;}"
-                + ".card{max-width:480px;margin:24px auto;background:#fff;border:1px solid #e2e6ec;border-radius:14px;padding:20px;}"
-                + "h1{margin:0 0 8px;font-size:20px;}p{margin:0;color:#475569;font-size:14px;line-height:1.5;}</style>\n"
-                + "</head>\n<body>\n<div class=\"card\"><h1>" + safeTitle + "</h1>"
-                + "<p>Ready in Phone Linux. Ask the agent to build your app and preview it live right here.</p></div>\n"
-                + "</body>\n</html>\n";
-        try (FileOutputStream fos = new FileOutputStream(indexHtml, false)) {
-            fos.write(starter.getBytes(StandardCharsets.UTF_8));
-        } catch (IOException ignored) {
         }
     }
 

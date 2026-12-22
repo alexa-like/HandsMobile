@@ -34,16 +34,35 @@ export interface AgentPlanItem {
   status: 'pending' | 'in_progress' | 'done' | 'failed';
 }
 
+export type AutonomyMode = 'ask_risky' | 'full_auto';
+
+export interface AgentFileChange {
+  path: string;
+  action: 'created' | 'modified' | 'deleted' | 'moved';
+  added: number;
+  removed: number;
+  newPath?: string;
+  preview?: string;
+}
+
+export interface PendingCommandApproval {
+  id: string;
+  command: string;
+  reason: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   plan?: AgentPlanItem[];
+  changes?: AgentFileChange[];
   toolSteps?: AgentToolStep[];
   sources?: WebSource[];
   timestamp: string;
   error?: boolean;
   cancelled?: boolean;
+  hitMaxRounds?: boolean;
   snapshotId?: string;
   snapshotUndone?: boolean;
   modelUsed?: string;

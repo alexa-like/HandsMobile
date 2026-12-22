@@ -261,6 +261,21 @@ export function deleteWorkspaceFile(workspaceDir: string, relPath: string): { de
   return { deleted: relPath };
 }
 
+export function moveWorkspaceFile(
+  workspaceDir: string,
+  fromPath: string,
+  toPath: string
+): { from: string; to: string } {
+  const srcFull = resolveSafeWorkspacePath(workspaceDir, fromPath);
+  const dstFull = resolveSafeWorkspacePath(workspaceDir, toPath);
+  if (!fs.existsSync(srcFull)) {
+    throw new Error(`Source path not found: ${fromPath}`);
+  }
+  fs.mkdirSync(path.dirname(dstFull), { recursive: true });
+  fs.renameSync(srcFull, dstFull);
+  return { from: fromPath, to: toPath };
+}
+
 /**
  * Quote-aware command tokenizer that rejects shell chaining/injection syntax.
  */
@@ -410,133 +425,4 @@ export async function runSafeWorkspaceCommand(
       }
     });
   });
-}
-
-export function seedStarterWorkspace(workspaceDir: string, projectName: string): void {
-  const existing = listWorkspaceFiles(workspaceDir);
-  if (existing.length > 0) return;
-
-  const safeTitle = projectName.replace(/[<>&"]/g, '');
-  writeWorkspaceFile(
-    workspaceDir,
-    'index.html',
-    `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${safeTitle}</title>
-    <link rel="stylesheet" href="styles.css" />
-  </head>
-  <body>
-    <main class="shell">
-      <p class="kicker">Workspace ready</p>
-      <h1>${safeTitle}</h1>
-      <p class="lead">
-        Ask the agent on the left to build a website, game, dashboard, or tool. Every file edit updates this live preview.
-      </p>
-      <div class="actions">
-        <button id="demo-btn" type="button">Test interactive button</button>
-        <span id="demo-count" class="count">Clicks: 0</span>
-      </div>
-    </main>
-    <script src="app.js"></script>
-  </body>
-</html>
-`
-  );
-
-  writeWorkspaceFile(
-    workspaceDir,
-    'styles.css',
-    `* {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
-}
-
-body {
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  font-family: system-ui, -apple-system, sans-serif;
-  background: #f6f7f9;
-  color: #0f172a;
-}
-
-.shell {
-  max-width: 520px;
-  width: 100%;
-  background: #ffffff;
-  border: 1px solid #e2e6ec;
-  border-radius: 16px;
-  padding: 36px;
-}
-
-.kicker {
-  font-size: 12px;
-  font-weight: 600;
-  color: #1d4ed8;
-  margin-bottom: 10px;
-}
-
-h1 {
-  font-size: 28px;
-  line-height: 1.2;
-  margin-bottom: 12px;
-}
-
-.lead {
-  font-size: 15px;
-  line-height: 1.6;
-  color: #475569;
-  margin-bottom: 24px;
-}
-
-.actions {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-
-button {
-  border: none;
-  background: #1d4ed8;
-  color: #ffffff;
-  font-size: 14px;
-  font-weight: 500;
-  padding: 10px 16px;
-  border-radius: 8px;
-  cursor: pointer;
-}
-
-button:hover {
-  background: #1e40af;
-}
-
-.count {
-  font-size: 14px;
-  color: #475569;
-  font-variant-numeric: tabular-nums;
-}
-`
-  );
-
-  writeWorkspaceFile(
-    workspaceDir,
-    'app.js',
-    `let clicks = 0;
-const btn = document.getElementById('demo-btn');
-const count = document.getElementById('demo-count');
-
-if (btn && count) {
-  btn.addEventListener('click', () => {
-    clicks += 1;
-    count.textContent = \`Clicks: \${clicks}\`;
-  });
-}
-`
-  );
 }

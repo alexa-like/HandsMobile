@@ -17,7 +17,6 @@ import {
   resolveSafeWorkspacePath,
   restoreWorkspaceSnapshot,
   runSafeWorkspaceCommand,
-  seedStarterWorkspace,
   writeWorkspaceBinaryFile,
   writeWorkspaceFile,
 } from './src/lib/workspaceSandbox.ts';
@@ -76,8 +75,7 @@ function loadProjectsMeta(): StoredProjectMeta[] {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-    const dir = ensureWorkspaceDir(starter.id);
-    seedStarterWorkspace(dir, starter.name);
+    ensureWorkspaceDir(starter.id);
     fs.writeFileSync(META_FILE, JSON.stringify([starter], null, 2), 'utf-8');
     return [starter];
   }
@@ -379,6 +377,9 @@ async function createServer() {
           req.body?.reasoningMode === 'fast' || req.body?.reasoningMode === 'deep'
             ? req.body.reasoningMode
             : 'auto',
+        previewErrors: Array.isArray(req.body?.previewErrors)
+          ? req.body.previewErrors.slice(0, 8)
+          : undefined,
         previousInteractionId:
           typeof req.body?.previousInteractionId === 'string'
             ? req.body.previousInteractionId
@@ -419,7 +420,6 @@ async function createServer() {
     const now = new Date().toISOString();
 
     const dir = ensureWorkspaceDir(id);
-    seedStarterWorkspace(dir, name);
 
     const list = loadProjectsMeta();
     const entry: StoredProjectMeta = { id, name, createdAt: now, updatedAt: now };
@@ -753,10 +753,18 @@ async function createServer() {
             sendEvent('files_changed', { projectId });
           },
           onTerminalEntry: (entry) => sendEvent('terminal_entry', entry),
-          onText: (text, sources, modelUsed) => sendEvent('assistant_message', { text, sources, modelUsed }),
+          onText: (text, sources, modelUsed, meta) =>
+            sendEvent('assistant_message', {
+              text,
+              sources,
+              modelUsed,
+              changes: meta?.changes,
+              hitMaxRounds: meta?.hitMaxRounds,
+            }),
         },
         controller.signal,
-        reasoningMode
+        reasoningMode,
+        Array.isArray(req.body?.previewErrors) ? req.body.previewErrors.slice(0, 8) : undefined
       );
 
       if (result.filesChanged) {
@@ -1128,11 +1136,33 @@ async function createServer() {
       let fullPath = resolveSafeWorkspacePath(dir, relPath);
       if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
         if (!path.extname(relPath)) {
-          fullPath = resolveSafeWorkspacePath(dir, 'index.html');
+          const rootIndex = resolveSafeWorkspacePath(dir, 'index.html');
+          const distIndex = resolveSafeWorkspacePath(dir, 'dist/index.html');
+          if (fs.existsSync(rootIndex) && fs.statSync(rootIndex).isFile()) {
+            fullPath = rootIndex;
+          } else if (fs.existsSync(distIndex) && fs.statSync(distIndex).isFile()) {
+            fullPath = distIndex;
+          }
         }
       }
       if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
-        res.status(404).type('text/html').send('<!doctype html><html><body style="font-family:system-ui;padding:24px;color:#475569">No preview file found. Ask the agent to create <code>index.html</code>.</body></html>');
+        const isRootRequest = !wildcard.trim() || relPath === 'index.html';
+        if (isRootRequest) {
+          const projectFiles = listWorkspaceFiles(dir);
+          const heading = projectFiles.length === 0 ? 'Workspace is empty' : 'No web preview entry yet';
+          const body =
+            projectFiles.length === 0
+              ? 'Ask the agent to build anything in the best language or framework for your goal.'
+              : `This project has ${projectFiles.length} file${projectFiles.length === 1 ? '' : 's'} with no built <code>index.html</code> or <code>dist/index.html</code>. Open <strong>Code</strong> or <strong>Terminal</strong> to inspect or run it.`;
+          res
+            .status(200)
+            .type('text/html')
+            .send(
+              `<!doctype html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/><title>${heading}</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a"><main style="max-width:440px;text-align:center"><h1 style="font-size:18px;font-weight:600;margin:0 0 8px">${heading}</h1><p style="font-size:13px;line-height:1.6;color:#475569;margin:0">${body}</p></main></body></html>`
+            );
+          return;
+        }
+        res.status(404).type('text/html').send('<!doctype html><html><body style="font-family:system-ui;padding:24px;color:#475569">Preview asset not found.</body></html>');
         return;
       }
 

@@ -1,6 +1,8 @@
 import type {
+  AgentFileChange,
   AgentPlanItem,
   AgentToolStep,
+  AutonomyMode,
   ProjectSummary,
   WebSource,
   WorkspaceFileEntry,
@@ -9,7 +11,9 @@ import { resolveApiUrl } from './appConfig';
 import {
   LoopDetector,
   applyAtomicEdits,
-  assessCommandRisk,
+  computeLineDiffStats,
+  evaluateCommandApproval,
+  extractFileOutline,
   formatMemoryForPrompt,
   mergeProjectMemory,
   normalizePlanSteps,
@@ -382,6 +386,7 @@ export interface LocalShellAgentCallbacks {
   onPlanUpdate?: (steps: AgentPlanItem[]) => void;
   onFilesChanged: () => void;
   onTerminalEntry: (entry: LocalShellExecResult & { command: string }) => void;
+  onRequestApproval?: (req: { command: string; reason: string }) => Promise<boolean>;
 }
 
 const MEMORY_FILE_PATH = '.handsmobile/memory.json';
@@ -393,10 +398,29 @@ export async function runLocalShellAgentTurn(options: {
   message: string;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   reasoningMode?: 'auto' | 'fast' | 'deep';
+  autonomyMode?: AutonomyMode;
+  previewErrors?: Array<{ message: string; source?: string; line?: number }>;
   signal?: AbortSignal;
   callbacks: LocalShellAgentCallbacks;
-}): Promise<{ text: string; sources: WebSource[]; modelUsed?: string }> {
-  const { projectId, arch, backendUrl, message, history, reasoningMode, signal, callbacks } = options;
+}): Promise<{
+  text: string;
+  sources: WebSource[];
+  modelUsed?: string;
+  changes: AgentFileChange[];
+  hitMaxRounds: boolean;
+}> {
+  const {
+    projectId,
+    arch,
+    backendUrl,
+    message,
+    history,
+    reasoningMode,
+    autonomyMode = 'ask_risky',
+    previewErrors,
+    signal,
+    callbacks,
+  } = options;
   const files = await localShellListFiles(projectId);
   let memoryText = '';
   let existingMemory: ProjectMemory = parseProjectMemory('');
@@ -416,6 +440,21 @@ export async function runLocalShellAgentTurn(options: {
   let toolResults: Array<{ call_id: string; name: string; result: string }> | undefined;
   const allSources: WebSource[] = [];
   const seenUrls = new Set<string>();
+  const changeMap = new Map<string, AgentFileChange>();
+  const recordChange = (change: AgentFileChange) => {
+    const prev = changeMap.get(change.path);
+    if (!prev) {
+      changeMap.set(change.path, change);
+      return;
+    }
+    changeMap.set(change.path, {
+      ...change,
+      action: prev.action === 'created' && change.action === 'modified' ? 'created' : change.action,
+      added: prev.added + change.added,
+      removed: prev.removed + change.removed,
+      preview: change.preview || prev.preview,
+    });
+  };
 
   for (let round = 0; round < 30; round += 1) {
     if (signal?.aborted) {
@@ -432,9 +471,10 @@ export async function runLocalShellAgentTurn(options: {
         mode: 'local-shell',
         engine: arch ? `Phone Linux (${arch})` : 'Phone Linux',
         message: round === 0 ? message : undefined,
-        history: round === 0 ? history.slice(-16) : undefined,
+        history: round === 0 ? history.slice(-24) : undefined,
         files: round === 0 ? files.map((f) => f.path) : undefined,
         memory: round === 0 ? memoryText : undefined,
+        previewErrors: round === 0 && previewErrors?.length ? previewErrors.slice(0, 8) : undefined,
         round,
         stuckCount,
         reasoningMode: reasoningMode ?? 'auto',
@@ -458,7 +498,13 @@ export async function runLocalShellAgentTurn(options: {
     }
 
     if (data.done || !data.functionCalls || data.functionCalls.length === 0) {
-      return { text: data.text?.trim() || 'Done.', sources: allSources, modelUsed: lastModelUsed };
+      return {
+        text: data.text?.trim() || 'Done.',
+        sources: allSources,
+        modelUsed: lastModelUsed,
+        changes: Array.from(changeMap.values()),
+        hitMaxRounds: false,
+      };
     }
 
     const nextResults: Array<{ call_id: string; name: string; result: string }> = [];
@@ -493,9 +539,20 @@ export async function runLocalShellAgentTurn(options: {
           case 'write_file': {
             const filePath = typeof args.path === 'string' ? args.path : '';
             const content = typeof args.content === 'string' ? args.content : '';
+            let before = '';
+            let existed = false;
+            try {
+              const existing = await localShellReadFile(filePath, projectId);
+              before = existing.content;
+              existed = true;
+            } catch {
+              existed = false;
+            }
             const written = await localShellWriteFile(filePath, content, projectId);
+            const diff = computeLineDiffStats(before, content);
+            recordChange({ path: filePath, action: existed ? 'modified' : 'created', ...diff });
             callbacks.onFilesChanged();
-            resultStr = JSON.stringify({ ok: true, ...written });
+            resultStr = JSON.stringify({ ok: true, ...written, added: diff.added, removed: diff.removed });
             break;
           }
           case 'edit_file': {
@@ -508,26 +565,73 @@ export async function runLocalShellAgentTurn(options: {
             }
             const nextContent = current.content.replace(target, replacement);
             const written = await localShellWriteFile(filePath, nextContent, projectId);
+            const diff = computeLineDiffStats(current.content, nextContent);
+            recordChange({ path: filePath, action: 'modified', ...diff });
             callbacks.onFilesChanged();
-            resultStr = JSON.stringify({ ok: true, ...written });
+            resultStr = JSON.stringify({ ok: true, ...written, added: diff.added, removed: diff.removed });
+            break;
+          }
+          case 'move_file': {
+            const fromPath = typeof args.from === 'string' ? args.from.trim() : '';
+            const toPath = typeof args.to === 'string' ? args.to.trim() : '';
+            if (!fromPath || !toPath) {
+              throw new Error('Both "from" and "to" paths are required.');
+            }
+            const srcFile = await localShellReadFile(fromPath, projectId);
+            await localShellWriteFile(toPath, srcFile.content, projectId);
+            await localShellDeleteFile(fromPath, projectId);
+            recordChange({ path: fromPath, action: 'moved', newPath: toPath, added: 0, removed: 0 });
+            callbacks.onFilesChanged();
+            resultStr = JSON.stringify({ ok: true, from: fromPath, to: toPath });
+            break;
+          }
+          case 'file_outline': {
+            const filePath = typeof args.path === 'string' ? args.path : '';
+            const read = await localShellReadFile(filePath, projectId);
+            const symbols = extractFileOutline(read.path, read.content);
+            resultStr = JSON.stringify({
+              path: read.path,
+              lineCount: read.content.split(/\r?\n/).length,
+              symbols,
+            });
             break;
           }
           case 'delete_file': {
             const filePath = typeof args.path === 'string' ? args.path : '';
+            let removed = 0;
+            try {
+              const read = await localShellReadFile(filePath, projectId);
+              removed = read.content ? read.content.split(/\r?\n/).length : 0;
+            } catch {
+              removed = 0;
+            }
             await localShellDeleteFile(filePath, projectId);
+            recordChange({ path: filePath, action: 'deleted', added: 0, removed });
             callbacks.onFilesChanged();
             resultStr = JSON.stringify({ ok: true, path: filePath });
             break;
           }
           case 'run_command': {
             const command = typeof args.command === 'string' ? args.command : '';
-            const risk = assessCommandRisk(command);
-            if (risk.dangerous) {
+            const risk = evaluateCommandApproval(command, autonomyMode);
+            if (risk.decision === 'block') {
               isError = true;
               resultStr = JSON.stringify({
-                error: `Blocked potentially destructive command (${risk.reason}). Ask the user to run it manually in the Terminal tab if intended.`,
+                error: `Blocked catastrophic command (${risk.reason}). Ask the user to run it manually in the Terminal tab if truly intended.`,
               });
               break;
+            }
+            if (risk.decision === 'ask') {
+              const approved = callbacks.onRequestApproval
+                ? await callbacks.onRequestApproval({ command, reason: risk.reason || 'Potentially risky command' })
+                : false;
+              if (!approved) {
+                isError = true;
+                resultStr = JSON.stringify({
+                  error: `Command denied by user (${risk.reason}). Choose a safer alternative or ask how to proceed.`,
+                });
+                break;
+              }
             }
             const exec = await localShellExec(command, undefined, { projectId });
             callbacks.onTerminalEntry({ command, ...exec });
@@ -580,8 +684,16 @@ export async function runLocalShellAgentTurn(options: {
               break;
             }
             await localShellWriteFile(filePath, applied.content, projectId);
+            const diff = computeLineDiffStats(current.content, applied.content);
+            recordChange({ path: filePath, action: 'modified', ...diff });
             callbacks.onFilesChanged();
-            resultStr = JSON.stringify({ ok: true, path: filePath, appliedCount: applied.appliedCount });
+            resultStr = JSON.stringify({
+              ok: true,
+              path: filePath,
+              appliedCount: applied.appliedCount,
+              added: diff.added,
+              removed: diff.removed,
+            });
             break;
           }
           case 'update_plan': {
@@ -609,11 +721,21 @@ export async function runLocalShellAgentTurn(options: {
               break;
             }
             const command = typeof args.command === 'string' ? args.command : '';
-            const risk = assessCommandRisk(command);
-            if (risk.dangerous) {
+            const risk = evaluateCommandApproval(command, autonomyMode);
+            if (risk.decision === 'block') {
               isError = true;
               resultStr = JSON.stringify({ error: `Blocked unsafe service command (${risk.reason}).` });
               break;
+            }
+            if (risk.decision === 'ask') {
+              const approved = callbacks.onRequestApproval
+                ? await callbacks.onRequestApproval({ command, reason: risk.reason || 'Potentially risky service command' })
+                : false;
+              if (!approved) {
+                isError = true;
+                resultStr = JSON.stringify({ error: `Service command denied by user (${risk.reason}).` });
+                break;
+              }
             }
             const svc = await bridge.startService({
               projectId,
@@ -671,7 +793,7 @@ export async function runLocalShellAgentTurn(options: {
               files: list.map((f) => f.path),
               note: hasIndex
                 ? 'Live preview is served locally over loopback in the Preview tab.'
-                : 'No index.html found yet.',
+                : 'No index.html or dist/index.html found yet (expected for CLI/backend projects, or run your build script for web frameworks).',
             });
             break;
           }
@@ -752,8 +874,10 @@ export async function runLocalShellAgentTurn(options: {
   }
 
   return {
-    text: 'Completed maximum tool steps (30) for this turn in the built-in Phone Linux workspace.',
+    text: 'Reached the 30-step limit for this turn in Phone Linux. Tap Continue below to keep working from where I stopped.',
     sources: allSources,
     modelUsed: lastModelUsed,
+    changes: Array.from(changeMap.values()),
+    hitMaxRounds: true,
   };
 }

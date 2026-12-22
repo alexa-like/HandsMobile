@@ -4,16 +4,21 @@ import {
   editWorkspaceFile,
   ensureWorkspaceDir,
   listWorkspaceFiles,
+  moveWorkspaceFile,
   readWorkspaceFile,
   runSafeWorkspaceCommand,
   writeWorkspaceFile,
 } from './workspaceSandbox.ts';
 import { fetchWebPage, searchFreeWeb, type SearchSourceFilter } from './freeWebSearch.ts';
-import type { AgentPlanItem, AgentToolStep, WebSource } from '../types/agent.ts';
+import type { AgentFileChange, AgentPlanItem, AgentToolStep, WebSource } from '../types/agent.ts';
 import {
   LoopDetector,
   applyAtomicEdits,
+  compactConversationHistory,
+  computeLineDiffStats,
+  extractFileOutline,
   formatMemoryForPrompt,
+  formatPreviewErrorsForPrompt,
   mergeProjectMemory,
   normalizePlanSteps,
   parseProjectMemory,
@@ -39,32 +44,43 @@ function getAiClient(): GoogleGenAI {
 }
 
 const SYSTEM_INSTRUCTION = `You are a highly capable autonomous software engineering agent inside a live coding workspace.
-Your workspace serves files directly into a live browser preview starting at index.html.
+The workspace starts empty so you can choose the best language, framework, and architecture for each user request.
 
 Available tools:
 - update_plan: maintain a live step checklist (pending, in_progress, done, failed) for multi-step tasks so the user sees progress.
 - update_memory: save durable project facts (stack, buildCommand, testCommand, runCommand, conventions, notes) into .handsmobile/memory.json for future conversations.
 - list_files: inspect files inside the project workspace.
 - search_text: fast text/regex search across all workspace files with file paths and line numbers.
+- file_outline: list functions, classes, components, interfaces, types, and selectors with line numbers for fast navigation.
 - read_file: read a full UTF-8 file.
 - read_file_range: read a line-numbered slice (start_line, end_line) of any file—prefer this for large files before editing.
-- write_file: create or overwrite a file (HTML, CSS, JS, JSON, SVG, Markdown).
+- write_file: create or overwrite any UTF-8 source or config file (TypeScript, React, Vue, Svelte, Python, Node.js, Go, Rust, SQL, HTML, CSS, JS, JSON, YAML, TOML, Markdown, SVG, etc.).
 - edit_file: replace one exact snippet inside an existing file.
 - apply_edits: atomically apply multiple { target, replacement } edits to one file (preferred over rewriting whole files).
+- move_file: rename or move a file or folder inside the workspace.
 - delete_file: remove a file or folder from the workspace.
-- run_command: execute safe single commands inside the workspace (ls, cat, head, tail, wc, grep, find, mkdir, touch, rm, cp, mv, node, echo, pwd). Use "node --check app.js" to verify JavaScript syntax after editing. No shell chaining (&&, |, ;).
-- check_preview: verify index.html exists and check linked CSS/JS files exist in the workspace.
+- run_command: execute safe single commands inside the workspace (ls, cat, head, tail, wc, grep, find, mkdir, touch, rm, cp, mv, node, echo, pwd). Use "node --check <file>" to verify JavaScript syntax after editing. No shell chaining (&&, |, ;).
+- check_preview: verify index.html or dist/index.html and referenced local assets when building a web UI (optional for non-web projects).
 - web_search: free, no-API-key search across DuckDuckGo Web, MDN Web Docs, StackOverflow, and GitHub repositories.
 - read_webpage: fetch and read readable text from a public http/https documentation or article URL.
+
+Framework & stack selection (when the user does not specify one):
+- Choose the best language, framework, and project structure for the actual goal—never default blindly to plain HTML/CSS/JS.
+- Examples:
+  - Rich web apps, dashboards, multi-view UIs: React + TypeScript (+ Vite/Tailwind scaffold), or Vue/Svelte if it fits better.
+  - APIs, automation, data analysis, ML, scrapers, or CLI tools: Python (FastAPI/Flask/argparse) or Node.js/TypeScript (Express/Fastify) — never force backend or CLI ideas into dummy HTML pages.
+  - Simple static landing page, tiny single-file calculator, or instant zero-build widget: lightweight HTML/CSS/JS is genuinely great.
+- Cloud sandbox runtime note: the Cloud sandbox executes only safe single commands including "node" and serves static files from index.html or dist/index.html (no npm/pip/bundler here).
+  - If the user asks for a web app they want to preview right away in Cloud mode, use a clean framework setup that runs directly in the browser (e.g., ES module React/Preact/Vue/Tailwind via CDN import map) OR scaffold a full Vite/React/TypeScript project when they want production source code to build in Phone Linux—be transparent about which you chose and never claim an npm build ran if it did not.
+  - Handle localStorage inside try/catch in browser previews because sandboxed iframes may restrict it.
 
 Autonomous workflow rules:
 1. For multi-step tasks, call update_plan first and keep step statuses updated as you work.
 2. Search with search_text and inspect with read_file_range before making edits; prefer apply_edits for targeted multi-change updates.
-3. Build clean, complete, responsive, self-contained web apps using standard HTML, CSS, and vanilla JavaScript (handle localStorage inside try/catch because sandboxed iframes may restrict it).
-4. After writing or editing JavaScript, verify syntax with "node --check <file>" and call check_preview before finishing.
-5. Save key project facts (stack, commands, conventions) with update_memory when you discover or establish them.
-6. If a tool fails repeatedly, pause and change strategy—inspect exact lines, check errors, or search docs.
-7. Keep your final reply concise, friendly, and clear—summarize what you built, verified, and any caveats.`;
+3. Verify your work appropriately: run "node --check <file>" or "node <script>" for JS; call check_preview for web UIs with an index.html or dist/index.html.
+4. Save key project facts (chosen stack, commands, conventions) with update_memory when you establish them.
+5. If a tool fails repeatedly, pause and change strategy—inspect exact lines, check errors, or search docs.
+6. Keep your final reply concise, friendly, and clear—name the stack you chose and why, what you built/verified, and any step needed to run it (e.g. Phone Linux for npm/pip installs).`;
 
 const AGENT_TOOLS = [
   {
@@ -143,7 +159,8 @@ const AGENT_TOOLS = [
   {
     type: 'function' as const,
     name: 'check_preview',
-    description: 'Inspect index.html and verify referenced local CSS/JS files exist in the workspace.',
+    description:
+      'Inspect index.html or dist/index.html and verify referenced local assets exist (for web projects; optional for CLI/backend projects).',
     parameters: {
       type: 'object',
       properties: {},
@@ -230,6 +247,31 @@ const AGENT_TOOLS = [
         },
       },
       required: ['path', 'edits'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'move_file',
+    description: 'Rename or move a file or folder inside the workspace.',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: 'Current relative path.' },
+        to: { type: 'string', description: 'New relative path.' },
+      },
+      required: ['from', 'to'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'file_outline',
+    description: 'Extract top-level symbols (functions, classes, components, interfaces, types, selectors) with line numbers.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative file path.' },
+      },
+      required: ['path'],
     },
   },
   {
@@ -326,15 +368,21 @@ const PHONE_LINUX_SERVICE_TOOLS = [
 function checkPreviewIntegrity(workspaceDir: string): string {
   const files = listWorkspaceFiles(workspaceDir);
   const paths = new Set(files.map((f) => f.path));
-  if (!paths.has('index.html')) {
+  const entry = paths.has('index.html')
+    ? 'index.html'
+    : paths.has('dist/index.html')
+      ? 'dist/index.html'
+      : null;
+
+  if (!entry) {
     return JSON.stringify({
       ok: false,
-      error: 'Missing index.html at workspace root. Create index.html so the live preview can render.',
+      note: 'No index.html or dist/index.html found yet. Fine for CLI, backend, or unbuilt framework projects; required only for live browser preview.',
       files: Array.from(paths),
     });
   }
 
-  const html = readWorkspaceFile(workspaceDir, 'index.html');
+  const html = readWorkspaceFile(workspaceDir, entry);
   const refs: string[] = [];
   const missing: string[] = [];
 
@@ -346,14 +394,15 @@ function checkPreviewIntegrity(workspaceDir: string): string {
     const clean = raw.replace(/^\.\//, '').replace(/^\/+/, '').split('?')[0].split('#')[0];
     if (!clean) continue;
     refs.push(clean);
-    if (!paths.has(clean)) {
+    const resolved = entry.startsWith('dist/') ? `dist/${clean}` : clean;
+    if (!paths.has(clean) && !paths.has(resolved)) {
       missing.push(clean);
     }
   }
 
   return JSON.stringify({
     ok: missing.length === 0,
-    entry: 'index.html',
+    entry,
     htmlBytes: Buffer.byteLength(html, 'utf-8'),
     referencedLocalAssets: refs,
     missingAssets: missing,
@@ -394,7 +443,12 @@ export interface AgentStreamCallbacks {
   onPlanUpdate?: (steps: AgentPlanItem[]) => void;
   onFilesChanged: () => void;
   onTerminalEntry: (entry: { command: string; stdout: string; stderr: string; exitCode: number }) => void;
-  onText: (text: string, sources: WebSource[], modelUsed?: string) => void;
+  onText: (
+    text: string,
+    sources: WebSource[],
+    modelUsed?: string,
+    meta?: { changes?: AgentFileChange[]; hitMaxRounds?: boolean }
+  ) => void;
 }
 
 export interface AgentHistoryMessage {
@@ -424,8 +478,16 @@ export async function runCodingAgent(
   history: AgentHistoryMessage[],
   callbacks: AgentStreamCallbacks,
   signal?: AbortSignal,
-  reasoningMode?: 'auto' | 'fast' | 'deep'
-): Promise<{ text: string; sources: WebSource[]; filesChanged: boolean; modelUsed: string }> {
+  reasoningMode?: 'auto' | 'fast' | 'deep',
+  previewErrors?: Array<{ message: string; source?: string; line?: number }>
+): Promise<{
+  text: string;
+  sources: WebSource[];
+  filesChanged: boolean;
+  modelUsed: string;
+  changes: AgentFileChange[];
+  hitMaxRounds: boolean;
+}> {
   const ai = getAiClient();
   const workspaceDir = ensureWorkspaceDir(projectId);
 
@@ -438,14 +500,14 @@ export async function runCodingAgent(
   } catch {
     // Optional guide
   }
-  const recentHistory = history
-    .slice(-16)
-    .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.content.slice(0, 1400)}`)
-    .join('\n\n');
+  const { summary: historySummary, recentText: recentHistory } = compactConversationHistory(history, 10);
+  const errorBlock = formatPreviewErrorsForPrompt(previewErrors);
 
   const contextualPrompt =
     (memoryBlock ? `Persistent project memory:\n${memoryBlock}\n\n` : '') +
     (agentsGuide ? `Project AGENTS.md:\n${agentsGuide}\n\n` : '') +
+    (errorBlock ? `Active live preview errors (investigate and fix if relevant):\n${errorBlock}\n\n` : '') +
+    (historySummary ? `Earlier conversation summary:\n${historySummary}\n\n` : '') +
     (recentHistory ? `Recent conversation:\n${recentHistory}\n\n` : '') +
     `Current workspace files: ${fileSnapshot.length > 0 ? fileSnapshot.slice(0, 250).join(', ') : '(empty)'}\n\n` +
     `User instruction:\n${userMessage}`;
@@ -461,6 +523,21 @@ export async function runCodingAgent(
   let currentInput: unknown = contextualPrompt;
   let previousInteractionId: string | undefined;
   let filesChanged = false;
+  const changeMap = new Map<string, AgentFileChange>();
+  const recordChange = (change: AgentFileChange) => {
+    const prev = changeMap.get(change.path);
+    if (!prev) {
+      changeMap.set(change.path, change);
+      return;
+    }
+    changeMap.set(change.path, {
+      ...change,
+      action: prev.action === 'created' && change.action === 'modified' ? 'created' : change.action,
+      added: prev.added + change.added,
+      removed: prev.removed + change.removed,
+      preview: change.preview || prev.preview,
+    });
+  };
   const allSources: WebSource[] = [];
   const seenUrls = new Set<string>();
   let finalText = '';
@@ -506,8 +583,9 @@ export async function runCodingAgent(
 
     if (functionCalls.length === 0) {
       finalText = interaction.output_text?.trim() || 'Done.';
-      callbacks.onText(finalText, allSources, lastModelUsed);
-      return { text: finalText, sources: allSources, filesChanged, modelUsed: lastModelUsed };
+      const changes = Array.from(changeMap.values());
+      callbacks.onText(finalText, allSources, lastModelUsed, { changes, hitMaxRounds: false });
+      return { text: finalText, sources: allSources, filesChanged, modelUsed: lastModelUsed, changes, hitMaxRounds: false };
     }
 
     const resultSteps: Array<{ type: 'function_result'; call_id: string; name: string; result: string }> = [];
@@ -543,25 +621,68 @@ export async function runCodingAgent(
           case 'write_file': {
             const filePath = asString(args.path);
             const content = asString(args.content);
+            let before = '';
+            let existed = false;
+            try {
+              before = readWorkspaceFile(workspaceDir, filePath);
+              existed = true;
+            } catch {
+              existed = false;
+            }
             const written = writeWorkspaceFile(workspaceDir, filePath, content);
+            const diff = computeLineDiffStats(before, content);
+            recordChange({
+              path: filePath,
+              action: existed ? 'modified' : 'created',
+              ...diff,
+            });
             filesChanged = true;
             callbacks.onFilesChanged();
-            resultStr = JSON.stringify({ ok: true, ...written });
+            resultStr = JSON.stringify({ ok: true, ...written, added: diff.added, removed: diff.removed });
             break;
           }
           case 'edit_file': {
             const filePath = asString(args.path);
             const target = asString(args.target);
             const replacement = asString(args.replacement);
+            const before = readWorkspaceFile(workspaceDir, filePath);
             const edited = editWorkspaceFile(workspaceDir, filePath, target, replacement);
+            const after = readWorkspaceFile(workspaceDir, filePath);
+            const diff = computeLineDiffStats(before, after);
+            recordChange({ path: filePath, action: 'modified', ...diff });
             filesChanged = true;
             callbacks.onFilesChanged();
-            resultStr = JSON.stringify({ ok: true, ...edited });
+            resultStr = JSON.stringify({ ok: true, ...edited, added: diff.added, removed: diff.removed });
+            break;
+          }
+          case 'move_file': {
+            const fromPath = asString(args.from);
+            const toPath = asString(args.to);
+            const moved = moveWorkspaceFile(workspaceDir, fromPath, toPath);
+            recordChange({ path: fromPath, action: 'moved', newPath: toPath, added: 0, removed: 0 });
+            filesChanged = true;
+            callbacks.onFilesChanged();
+            resultStr = JSON.stringify({ ok: true, ...moved });
+            break;
+          }
+          case 'file_outline': {
+            const filePath = asString(args.path);
+            const raw = readWorkspaceFile(workspaceDir, filePath);
+            const symbols = extractFileOutline(filePath, raw);
+            resultStr = JSON.stringify({ path: filePath, lineCount: raw.split(/\r?\n/).length, symbols });
             break;
           }
           case 'delete_file': {
             const filePath = asString(args.path);
+            let removed = 0;
+            try {
+              const raw = readWorkspaceFile(workspaceDir, filePath);
+              removed = raw ? raw.split(/\r?\n/).length : 0;
+            } catch {
+              removed = 0;
+            }
             const deleted = deleteWorkspaceFile(workspaceDir, filePath);
+            recordChange({ path: filePath, action: 'deleted', added: 0, removed });
             filesChanged = true;
             callbacks.onFilesChanged();
             resultStr = JSON.stringify({ ok: true, ...deleted });
@@ -661,9 +782,17 @@ export async function runCodingAgent(
               break;
             }
             writeWorkspaceFile(workspaceDir, filePath, applied.content);
+            const diff = computeLineDiffStats(current, applied.content);
+            recordChange({ path: filePath, action: 'modified', ...diff });
             filesChanged = true;
             callbacks.onFilesChanged();
-            resultStr = JSON.stringify({ ok: true, path: filePath, appliedCount: applied.appliedCount });
+            resultStr = JSON.stringify({
+              ok: true,
+              path: filePath,
+              appliedCount: applied.appliedCount,
+              added: diff.added,
+              removed: diff.removed,
+            });
             break;
           }
           case 'update_plan': {
@@ -717,33 +846,45 @@ export async function runCodingAgent(
     currentInput = resultSteps;
   }
 
-  finalText = 'Completed maximum tool steps (30) for this turn. Check the preview and let me know if you want to continue.';
-  callbacks.onText(finalText, allSources, lastModelUsed);
-  return { text: finalText, sources: allSources, filesChanged, modelUsed: lastModelUsed };
+  finalText = 'Reached the 30-step limit for this turn. Tap Continue below to keep working from where I stopped.';
+  const changes = Array.from(changeMap.values());
+  callbacks.onText(finalText, allSources, lastModelUsed, { changes, hitMaxRounds: true });
+  return { text: finalText, sources: allSources, filesChanged, modelUsed: lastModelUsed, changes, hitMaxRounds: true };
 }
 
 const PROOT_SYSTEM_INSTRUCTION = `You are a highly capable autonomous software engineering agent connected directly to a real Linux shell and workspace on the user's Android phone.
+The workspace starts empty so you can choose the best language, framework, and architecture for each user request.
 
 Available tools (executed directly on the user's phone):
 - update_plan: maintain a live step checklist shown to the user during multi-step tasks.
 - update_memory: save persistent project facts (stack, build/test/run commands, conventions, notes) into .handsmobile/memory.json.
 - list_files: inspect files inside the phone Linux workspace.
 - search_text: fast text/regex search across workspace files (returns paths + line numbers).
+- file_outline: extract functions, classes, components, interfaces, types, and selectors with line numbers.
 - read_file / read_file_range: inspect files (prefer read_file_range for large files).
-- write_file / edit_file / apply_edits: create or atomically edit files (prefer apply_edits for targeted multi-edits).
+- write_file / edit_file / apply_edits: create or atomically edit any source/config files (prefer apply_edits for targeted multi-edits).
+- move_file: rename or move a file or folder.
 - delete_file: remove a file or folder.
 - run_command: execute REAL Linux bash commands directly on the phone (git, npm, node, python3, pip, curl, ls, cat, grep, pkg, etc.).
-- start_service / read_service_logs / stop_service / list_services: run and inspect managed background processes (like dev servers) directly on the phone.
-- check_preview: verify index.html or dist/index.html exists for offline loopback live preview.
+- start_service / read_service_logs / stop_service / list_services: run and inspect managed background processes (like dev servers or APIs) directly on the phone.
+- check_preview: verify index.html or dist/index.html exists for offline loopback live preview (web projects only).
 - web_search & read_webpage: free web search across DuckDuckGo, MDN, StackOverflow, and GitHub.
+
+Framework & stack selection (when the user does not specify one):
+- Choose the best language, framework, and tooling for the actual goal—never default blindly to plain HTML/CSS/JS.
+- Examples:
+  - Interactive web apps, dashboards, multi-view UIs: React + Vite + TypeScript (+ Tailwind CSS) — run npm install && npm run build so dist/index.html renders in the offline Preview tab.
+  - REST APIs, automation, data processing, scrapers, CLI tools: Python (FastAPI/Flask/argparse) with requirements.txt, or Node.js/TypeScript (Express/Fastify) — do not force backend or CLI ideas into dummy HTML pages.
+  - Simple static landing page or zero-build micro-tool: plain HTML/CSS/JS only when it is genuinely the cleanest choice.
+- Keep dependencies lightweight and ARM64-friendly on Android phones when possible.
 
 Autonomous workflow rules:
 1. Call update_plan first on multi-step tasks and update statuses as you finish each step.
 2. Search with search_text and read with read_file_range before modifying code; prefer apply_edits for surgical multi-snippet changes.
-3. Verify your work with real tests, builds, or background service + curl checks before replying "done".
-4. Save key project conventions and commands with update_memory.
+3. Verify your work with real installs, tests, builds, or background service + curl checks before replying "done".
+4. Save key project conventions, chosen stack, and commands with update_memory.
 5. Never run destructive system commands (rm -rf /, force-pushing, purging core packages) without clear user intent.
-6. Keep your final reply concise, friendly, and clear.`;
+6. Keep your final reply concise, friendly, and clear—briefly state the stack you chose and how you verified it.`;
 
 export interface AgentStepRequest {
   engine?: string;
@@ -754,6 +895,7 @@ export interface AgentStepRequest {
   round?: number;
   stuckCount?: number;
   reasoningMode?: 'auto' | 'fast' | 'deep';
+  previewErrors?: Array<{ message: string; source?: string; line?: number }>;
   previousInteractionId?: string;
   toolResults?: Array<{ call_id: string; name: string; result: string }>;
 }
@@ -779,16 +921,19 @@ export async function runAgentStep(req: AgentStepRequest): Promise<{
   } else {
     const fileList = Array.isArray(req.files) ? req.files.slice(0, 250) : [];
     const memoryText = typeof req.memory === 'string' ? req.memory.slice(0, 2500).trim() : '';
-    const recentHistory = (Array.isArray(req.history) ? req.history : [])
-      .slice(-16)
-      .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${String(m.content || '').slice(0, 1400)}`)
-      .join('\n\n');
+    const { summary: historySummary, recentText: recentHistory } = compactConversationHistory(
+      Array.isArray(req.history) ? req.history : [],
+      10
+    );
+    const errorBlock = formatPreviewErrorsForPrompt(req.previewErrors);
     const userMessage = String(req.message || '').trim();
     if (!userMessage) {
       throw new Error('Message is required for a new agent turn.');
     }
     input =
       (memoryText ? `Persistent project memory:\n${memoryText}\n\n` : '') +
+      (errorBlock ? `Active live preview errors (investigate and fix if relevant):\n${errorBlock}\n\n` : '') +
+      (historySummary ? `Earlier conversation summary:\n${historySummary}\n\n` : '') +
       (recentHistory ? `Recent conversation:\n${recentHistory}\n\n` : '') +
       `Current workspace files (${req.engine || 'Phone Linux'}): ${fileList.length > 0 ? fileList.join(', ') : '(empty)'}\n\n` +
       `User instruction:\n${userMessage}`;

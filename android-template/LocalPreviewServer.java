@@ -171,6 +171,37 @@ public final class LocalPreviewServer {
                 }
             }
             if (!candidate.isFile()) {
+                if ("index.html".equals(decoded)) {
+                    String[] rootEntries = root.list();
+                    boolean empty = rootEntries == null || rootEntries.length == 0;
+                    String heading = empty ? "Workspace is empty" : "No web preview entry yet";
+                    String message = empty
+                        ? "Ask the agent to build anything in the best language or framework for your goal."
+                        : "Open Code or Terminal to inspect or run non-web or unbuilt projects, or build to dist/index.html.";
+                    byte[] page = (
+                        "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\"/>"
+                            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"/>"
+                            + "<title>" + heading + "</title></head>"
+                            + "<body style=\"margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;"
+                            + "font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a\">"
+                            + "<main style=\"max-width:440px;text-align:center\">"
+                            + "<h1 style=\"font-size:18px;font-weight:600;margin:0 0 8px\">" + heading + "</h1>"
+                            + "<p style=\"font-size:13px;line-height:1.6;color:#475569;margin:0\">" + message + "</p>"
+                            + "</main></body></html>"
+                    ).getBytes(StandardCharsets.UTF_8);
+                    String headers =
+                        "HTTP/1.1 200 OK\r\n"
+                            + "Content-Type: text/html; charset=utf-8\r\n"
+                            + "Content-Length: " + page.length + "\r\n"
+                            + "Cache-Control: no-store\r\n"
+                            + "Connection: close\r\n\r\n";
+                    out.write(headers.getBytes(StandardCharsets.US_ASCII));
+                    if ("GET".equals(method)) {
+                        out.write(page);
+                    }
+                    out.flush();
+                    return;
+                }
                 writeText(out, 404, "Not Found", "File not found: " + decoded);
                 return;
             }

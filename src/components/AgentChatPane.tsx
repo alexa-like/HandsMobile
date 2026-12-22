@@ -5,15 +5,27 @@ import {
   ChevronRight,
   Circle,
   ExternalLink,
+  FileCode2,
+  FileDiff,
   ListChecks,
   Loader2,
+  Play,
   Send,
+  ShieldCheck,
+  ShieldOff,
   Square,
   Trash2,
   Undo2,
 } from 'lucide-react';
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { AgentPlanItem, AgentToolStep, ChatMessage } from '../types/agent';
+import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AgentFileChange,
+  AgentPlanItem,
+  AgentToolStep,
+  AutonomyMode,
+  ChatMessage,
+  PendingCommandApproval,
+} from '../types/agent';
 import { AgentMarkdown } from './AgentMarkdown';
 
 export type ReasoningMode = 'auto' | 'fast' | 'deep';
@@ -23,8 +35,14 @@ interface AgentChatPaneProps {
   running: boolean;
   liveSteps: AgentToolStep[];
   livePlan?: AgentPlanItem[];
+  workspaceFiles?: string[];
   reasoningMode?: ReasoningMode;
   onReasoningModeChange?: (mode: ReasoningMode) => void;
+  autonomyMode?: AutonomyMode;
+  onAutonomyModeChange?: (mode: AutonomyMode) => void;
+  pendingApproval?: PendingCommandApproval | null;
+  onApproveCommand?: () => void;
+  onDenyCommand?: () => void;
   onSend: (prompt: string) => void;
   onStop: () => void;
   onClearChat: () => void;
@@ -34,10 +52,10 @@ interface AgentChatPaneProps {
 }
 
 const STARTER_PROMPTS = [
-  'Build a sleek todo app with filters and categories',
-  'Create a modern scientific calculator app',
-  'Make a responsive personal portfolio landing page',
-  'Build a Pomodoro focus timer with session history',
+  'Build a task tracker web app with filters and categories',
+  'Create a REST API for managing bookmarks and tags',
+  'Make a responsive personal portfolio website',
+  'Write a CLI expense tracker that saves JSON reports',
 ];
 
 const REASONING_OPTIONS: Array<{ value: ReasoningMode; label: string }> = [
@@ -49,6 +67,7 @@ const REASONING_OPTIONS: Array<{ value: ReasoningMode; label: string }> = [
 function summarizeToolArgs(step: AgentToolStep): string {
   const args = step.args || {};
   if (typeof args.path === 'string') return args.path;
+  if (typeof args.from === 'string' && typeof args.to === 'string') return `${args.from} → ${args.to}`;
   if (typeof args.command === 'string') return args.command;
   if (typeof args.name === 'string') return args.name;
   if (typeof args.query === 'string') return args.query;
@@ -58,6 +77,61 @@ function summarizeToolArgs(step: AgentToolStep): string {
 
 function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
+}
+
+function ChangesSummaryCard({ changes }: { changes: AgentFileChange[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const totalAdded = changes.reduce((sum, c) => sum + c.added, 0);
+  const totalRemoved = changes.reduce((sum, c) => sum + c.removed, 0);
+
+  return (
+    <div className="border border-[#E2E6EC] rounded-lg bg-[#F8FAFC] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs hover:bg-[#F1F5F9] transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <FileDiff className="w-3.5 h-3.5 text-[#475569] shrink-0" aria-hidden="true" />
+          <span className="font-medium text-[#0F172A]">
+            {changes.length} file{changes.length === 1 ? '' : 's'} changed
+          </span>
+          <span className="font-mono text-[10px] tabular-nums text-[#15803D]">+{totalAdded}</span>
+          <span className="font-mono text-[10px] tabular-nums text-[#B91C1C]">-{totalRemoved}</span>
+        </div>
+        {expanded ? (
+          <ChevronDown className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
+        )}
+      </button>
+
+      {expanded && (
+        <ul className="border-t border-[#E2E6EC] bg-white divide-y divide-[#F1F5F9]">
+          {changes.map((c, idx) => (
+            <li key={`${idx}-${c.path}-${c.action}`} className="px-3 py-2 space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-mono text-[#0F172A] truncate">
+                  {c.action === 'moved' && c.newPath ? `${c.path} → ${c.newPath}` : c.path}
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px] tabular-nums">
+                  <span className="text-[#64748B]">{c.action}</span>
+                  {c.added > 0 && <span className="text-[#15803D]">+{c.added}</span>}
+                  {c.removed > 0 && <span className="text-[#B91C1C]">-{c.removed}</span>}
+                </div>
+              </div>
+              {c.preview && (
+                <pre className="text-[10px] font-mono leading-relaxed whitespace-pre-wrap break-words bg-[#F8FAFC] border border-[#E2E6EC] rounded p-2 text-[#334155] max-h-32 overflow-auto">
+                  {c.preview}
+                </pre>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 function PlanChecklistCard({
@@ -186,8 +260,14 @@ export function AgentChatPane({
   running,
   liveSteps,
   livePlan = [],
+  workspaceFiles = [],
   reasoningMode = 'auto',
   onReasoningModeChange,
+  autonomyMode = 'ask_risky',
+  onAutonomyModeChange,
+  pendingApproval,
+  onApproveCommand,
+  onDenyCommand,
   onSend,
   onStop,
   onClearChat,
@@ -197,10 +277,27 @@ export function AgentChatPane({
 }: AgentChatPaneProps) {
   const [input, setInput] = useState('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, liveSteps, livePlan, running]);
+  }, [messages, liveSteps, livePlan, pendingApproval, running]);
+
+  const mentionMatch = useMemo(() => {
+    const match = input.match(/(?:^|\s)@([^\s@]*)$/);
+    if (!match) return null;
+    const query = match[1].toLowerCase();
+    const candidates = workspaceFiles
+      .filter((p) => !query || p.toLowerCase().includes(query))
+      .slice(0, 6);
+    if (candidates.length === 0) return null;
+    return { token: `@${match[1]}`, candidates };
+  }, [input, workspaceFiles]);
+
+  function insertMention(filePath: string) {
+    setInput((prev) => prev.replace(/@([^\s@]*)$/, `@${filePath} `));
+    textareaRef.current?.focus();
+  }
 
   function submit() {
     const trimmed = input.trim();
@@ -225,7 +322,7 @@ export function AgentChatPane({
     <section className="flex flex-col h-full bg-white md:border-r border-[#E2E6EC] min-w-0">
       <div className="h-11 px-4 border-b border-[#E2E6EC] flex items-center justify-between gap-2 shrink-0">
         <span className="text-xs font-semibold text-[#0F172A]">Agent</span>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {onReasoningModeChange && (
             <div
               role="group"
@@ -253,16 +350,45 @@ export function AgentChatPane({
               })}
             </div>
           )}
+          {onAutonomyModeChange && (
+            <button
+              type="button"
+              disabled={running}
+              onClick={() =>
+                onAutonomyModeChange(autonomyMode === 'ask_risky' ? 'full_auto' : 'ask_risky')
+              }
+              title={
+                autonomyMode === 'ask_risky'
+                  ? 'Safety on: asks before risky shell commands (tap for full auto)'
+                  : 'Full auto: runs risky commands without asking (catastrophic commands stay blocked)'
+              }
+              aria-label={
+                autonomyMode === 'ask_risky'
+                  ? 'Switch to full auto mode'
+                  : 'Switch to ask before risky commands'
+              }
+              className={`h-6 w-6 inline-flex items-center justify-center rounded-md border transition-colors cursor-pointer disabled:opacity-50 ${
+                autonomyMode === 'ask_risky'
+                  ? 'border-[#DBEAFE] bg-[#EFF6FF] text-[#1D4ED8]'
+                  : 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+              }`}
+            >
+              {autonomyMode === 'ask_risky' ? (
+                <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <ShieldOff className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+          )}
           {messages.length > 0 && (
             <button
               type="button"
               onClick={onClearChat}
               disabled={running}
               aria-label="Clear conversation"
-              className="inline-flex items-center gap-1 text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1 text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer disabled:opacity-50 ml-0.5"
             >
               <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Clear</span>
             </button>
           )}
         </div>
@@ -276,7 +402,7 @@ export function AgentChatPane({
                 What should I build?
               </h1>
               <p className="mt-1 text-xs leading-relaxed text-[#475569]">
-                I can search across your codebase, read line ranges, apply multi-file edits, track plans and project memory, run safe commands, manage background dev servers in Phone Linux, search the web, and check your live preview.
+                I pick the best stack for your goal, search and outline code, make atomic edits, track plans and memory, auto-check live preview errors, and run background services in Phone Linux. Type <span className="font-mono">@</span> to mention a file.
               </p>
             </div>
 
@@ -318,6 +444,10 @@ export function AgentChatPane({
               </div>
             )}
 
+            {msg.changes && msg.changes.length > 0 && (
+              <ChangesSummaryCard changes={msg.changes} />
+            )}
+
             <div
               className={`text-sm leading-relaxed break-words rounded-xl px-3.5 py-2.5 ${
                 msg.role === 'user'
@@ -336,8 +466,21 @@ export function AgentChatPane({
               )}
             </div>
 
-            {msg.snapshotId && !msg.snapshotUndone && availableSnapshotIds.has(msg.snapshotId) && (
-              <div className="pt-0.5">
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              {msg.hitMaxRounds && !running && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSend('Continue where you left off and finish the remaining plan steps.')
+                  }
+                  className="inline-flex items-center gap-1.5 h-7 px-2.5 text-[11px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md transition-colors cursor-pointer"
+                >
+                  <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                  <span>Continue</span>
+                </button>
+              )}
+
+              {msg.snapshotId && !msg.snapshotUndone && availableSnapshotIds.has(msg.snapshotId) && (
                 <button
                   type="button"
                   onClick={() => void onUndoSnapshot(msg.snapshotId!)}
@@ -349,8 +492,8 @@ export function AgentChatPane({
                     {undoingSnapshotId === msg.snapshotId ? 'Restoring...' : 'Undo these changes'}
                   </span>
                 </button>
-              </div>
-            )}
+              )}
+            </div>
 
             {msg.snapshotUndone && (
               <p className="text-[11px] text-[#64748B]">Changes undone.</p>
@@ -386,6 +529,40 @@ export function AgentChatPane({
             {livePlan.length > 0 && (
               <PlanChecklistCard steps={livePlan} defaultExpanded={true} />
             )}
+            {pendingApproval && (
+              <div
+                role="alertdialog"
+                aria-label="Approve risky command"
+                className="border border-[#FCD34D] bg-[#FFFBEB] rounded-lg p-3 space-y-2"
+              >
+                <div className="flex items-start gap-2">
+                  <ShieldCheck className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-xs font-semibold text-[#92400E]">Approval needed</p>
+                    <p className="text-[11px] text-[#78350F]">{pendingApproval.reason}</p>
+                    <pre className="text-[11px] font-mono bg-white border border-[#FDE68A] rounded px-2 py-1.5 text-[#0F172A] overflow-x-auto">
+                      {pendingApproval.command}
+                    </pre>
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={onDenyCommand}
+                    className="h-8 px-3 text-xs font-medium text-[#475569] bg-white hover:bg-[#F8FAFC] border border-[#CBD5E1] rounded-md cursor-pointer"
+                  >
+                    Deny
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onApproveCommand}
+                    className="h-8 px-3 text-xs font-medium text-white bg-[#B45309] hover:bg-[#92400E] rounded-md cursor-pointer"
+                  >
+                    Approve &amp; Run
+                  </button>
+                </div>
+              </div>
+            )}
             {liveSteps.length > 0 && (
               <div className="space-y-1.5">
                 {liveSteps.map((step) => (
@@ -399,19 +576,35 @@ export function AgentChatPane({
         <div ref={bottomRef} />
       </div>
 
-      <form onSubmit={handleSubmit} className="p-3 border-t border-[#E2E6EC] bg-white shrink-0">
+      <form onSubmit={handleSubmit} className="relative p-3 border-t border-[#E2E6EC] bg-white shrink-0">
+        {mentionMatch && !running && (
+          <div className="absolute left-3 right-3 bottom-full mb-1.5 bg-white border border-[#E2E6EC] rounded-lg shadow-lg overflow-hidden z-20">
+            {mentionMatch.candidates.map((filePath) => (
+              <button
+                key={filePath}
+                type="button"
+                onClick={() => insertMention(filePath)}
+                className="w-full px-3 py-2 text-left text-xs font-mono text-[#0F172A] hover:bg-[#EFF6FF] hover:text-[#1D4ED8] flex items-center gap-2 cursor-pointer"
+              >
+                <FileCode2 className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
+                <span className="truncate">{filePath}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <div className="flex items-end gap-2">
           <label htmlFor="agent-prompt" className="sr-only">
             Tell the agent what to build or change
           </label>
           <textarea
+            ref={textareaRef}
             id="agent-prompt"
             rows={2}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={running}
-            placeholder="Ask to create an app, edit files, delete a file, or check preview..."
+            placeholder="Describe what to build, or type @ to attach a file..."
             className="flex-1 resize-none px-3 py-2 text-sm bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A] placeholder:text-[#64748B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white disabled:opacity-60"
           />
           {running ? (
