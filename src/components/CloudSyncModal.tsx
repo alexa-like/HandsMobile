@@ -44,8 +44,15 @@ export function CloudSyncModal({
   onOpenCloudProject,
   onToast,
 }: CloudSyncModalProps) {
-  const { user, authBusy, authError, signInWithGoogle, signOutUser, clearAuthError } =
-    useFirebaseAuth();
+  const {
+    cloudConfigured,
+    user,
+    authBusy,
+    authError,
+    signInWithGoogle,
+    signOutUser,
+    clearAuthError,
+  } = useFirebaseAuth();
   const [cloudProjects, setCloudProjects] = useState<CloudProjectRecord[]>([]);
   const [loadingList, setLoadingList] = useState(false);
   const [pullingId, setPullingId] = useState<string | null>(null);
@@ -152,9 +159,16 @@ export function CloudSyncModal({
                   <span className="font-mono">node_modules</span> and build outputs are skipped, and unchanged files are cached locally to save mobile data.
                 </p>
               </div>
+              {!cloudConfigured && (
+                <div className="p-3 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] text-xs text-[#92400E] leading-relaxed">
+                  Cloud Sync config is not included in this build. To enable it in GitHub APK builds, add{' '}
+                  <span className="font-mono">VITE_FIREBASE_CONFIG</span> as a repository secret or commit{' '}
+                  <span className="font-mono">firebase-applet-config.json</span>.
+                </div>
+              )}
               <button
                 type="button"
-                disabled={authBusy}
+                disabled={authBusy || !cloudConfigured}
                 onClick={() => void signInWithGoogle()}
                 className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-medium transition-colors cursor-pointer disabled:opacity-50"
               >

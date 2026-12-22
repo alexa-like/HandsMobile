@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { GoogleAuthProvider, getAuth } from 'firebase/auth';
+import { GoogleAuthProvider, getAuth, type Auth } from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -9,11 +9,35 @@ import {
   persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { parseFirebaseWebConfig, type FirebaseWebConfig } from './firebaseConfig';
 
-const app = initializeApp(firebaseConfig);
+declare const __FIREBASE_CONFIG__: FirebaseWebConfig | null | undefined;
 
-function createFirestoreInstance(): Firestore {
+function readRuntimeFirebaseConfig(): FirebaseWebConfig | null {
+  try {
+    if (typeof __FIREBASE_CONFIG__ !== 'undefined' && __FIREBASE_CONFIG__) {
+      const parsed = parseFirebaseWebConfig(__FIREBASE_CONFIG__);
+      if (parsed) return parsed;
+    }
+  } catch {
+    // Running outside Vite bundle
+  }
+  try {
+    const envVal = (import.meta as unknown as { env?: Record<string, unknown> })?.env
+      ?.VITE_FIREBASE_CONFIG;
+    return parseFirebaseWebConfig(envVal);
+  } catch {
+    return null;
+  }
+}
+
+const firebaseConfig = readRuntimeFirebaseConfig();
+export const isFirebaseConfigured = Boolean(firebaseConfig);
+
+function createFirestoreInstance(
+  app: ReturnType<typeof initializeApp>,
+  databaseId: string
+): Firestore {
   try {
     // Offline IndexedDB cache makes repeat opens instant and saves mobile data
     return initializeFirestore(
@@ -23,17 +47,28 @@ function createFirestoreInstance(): Firestore {
           tabManager: persistentMultipleTabManager(),
         }),
       },
-      firebaseConfig.firestoreDatabaseId
+      databaseId
     );
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    return getFirestore(app, databaseId);
   }
 }
 
-export const db = createFirestoreInstance();
-export const auth = getAuth(app);
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
+let initializedDb: Firestore | null = null;
+let initializedAuth: Auth | null = null;
+let initializedProvider: GoogleAuthProvider | null = null;
+
+if (firebaseConfig) {
+  const app = initializeApp(firebaseConfig);
+  initializedDb = createFirestoreInstance(app, firebaseConfig.firestoreDatabaseId);
+  initializedAuth = getAuth(app);
+  initializedProvider = new GoogleAuthProvider();
+  initializedProvider.setCustomParameters({ prompt: 'select_account' });
+}
+
+export const db: Firestore | null = initializedDb;
+export const auth: Auth | null = initializedAuth;
+export const googleProvider: GoogleAuthProvider | null = initializedProvider;
 
 export enum OperationType {
   CREATE = 'create',
@@ -66,16 +101,17 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const currentUser = auth?.currentUser;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: currentUser?.uid,
+      email: currentUser?.email,
+      emailVerified: currentUser?.emailVerified,
+      isAnonymous: currentUser?.isAnonymous,
+      tenantId: currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -90,7 +126,7 @@ export function handleFirestoreError(
 let connectionTested = false;
 
 export async function testConnection(): Promise<void> {
-  if (connectionTested) return;
+  if (connectionTested || !db) return;
   connectionTested = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));

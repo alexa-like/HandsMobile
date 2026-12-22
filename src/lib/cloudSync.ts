@@ -11,6 +11,7 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type Firestore,
 } from 'firebase/firestore';
 import {
   MAX_SYNC_FILES_PER_PROJECT,
@@ -22,6 +23,13 @@ import {
 } from './cloudSyncHelpers';
 import { OperationType, db, handleFirestoreError } from './firebase';
 import type { ChatMessage } from '../types/agent';
+
+function requireDb(): Firestore {
+  if (!db) {
+    throw new Error('Cloud sync is not configured in this build.');
+  }
+  return db;
+}
 
 export interface CloudProjectRecord {
   id: string;
@@ -91,10 +99,11 @@ function saveSyncedMessageCount(uid: string, projectId: string, count: number): 
 }
 
 export async function listCloudProjects(uid: string): Promise<CloudProjectRecord[]> {
+  const firestore = requireDb();
   const pathStr = `users/${uid}/projects`;
   try {
     const q = query(
-      collection(db, 'users', uid, 'projects'),
+      collection(firestore, 'users', uid, 'projects'),
       where('ownerId', '==', uid),
       limit(50)
     );
@@ -122,8 +131,9 @@ async function ensureCloudProjectDoc(
   name: string,
   fileCount: number
 ): Promise<void> {
+  const firestore = requireDb();
   const pathStr = `users/${uid}/projects/${cloudProjectId}`;
-  const ref = doc(db, 'users', uid, 'projects', cloudProjectId);
+  const ref = doc(firestore, 'users', uid, 'projects', cloudProjectId);
   const safeName = (name.trim() || 'Untitled App').slice(0, 60);
   const boundedCount = Math.max(0, Math.min(500, Math.floor(fileCount)));
 
@@ -162,6 +172,7 @@ export async function pushProjectDeltaToCloud(params: {
   messages?: ChatMessage[];
   forceFull?: boolean;
 }): Promise<SyncResultSummary> {
+  const firestore = requireDb();
   const cloudProjectId = sanitizeCloudId(params.projectId, 'proj');
   const prevManifest = params.forceFull ? {} : readManifest(params.uid, cloudProjectId);
   const delta = computeSyncDelta(params.files, prevManifest);
@@ -171,7 +182,7 @@ export async function pushProjectDeltaToCloud(params: {
 
   const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
   for (const item of delta.toUpload) {
-    const ref = doc(db, 'users', params.uid, 'projects', cloudProjectId, 'files', item.docId);
+    const ref = doc(firestore, 'users', params.uid, 'projects', cloudProjectId, 'files', item.docId);
     ops.push((batch) =>
       batch.set(ref, {
         ownerId: params.uid,
@@ -186,13 +197,13 @@ export async function pushProjectDeltaToCloud(params: {
   }
 
   for (const del of delta.toDelete) {
-    const ref = doc(db, 'users', params.uid, 'projects', cloudProjectId, 'files', del.docId);
+    const ref = doc(firestore, 'users', params.uid, 'projects', cloudProjectId, 'files', del.docId);
     ops.push((batch) => batch.delete(ref));
   }
 
   // Commit in chunks safely below Firestore's 500-operation batch cap
   for (let i = 0; i < ops.length; i += 250) {
-    const batch = writeBatch(db);
+    const batch = writeBatch(firestore);
     for (const fn of ops.slice(i, i + 250)) {
       fn(batch);
     }
@@ -211,11 +222,11 @@ export async function pushProjectDeltaToCloud(params: {
     const boundedMsgs = params.messages.slice(-MAX_SYNC_MESSAGES_PER_PROJECT);
     const alreadySynced = params.forceFull ? 0 : readSyncedMessageCount(params.uid, cloudProjectId);
     if (boundedMsgs.length > alreadySynced) {
-      const msgBatch = writeBatch(db);
+      const msgBatch = writeBatch(firestore);
       for (let i = alreadySynced; i < boundedMsgs.length; i += 1) {
         const msg = boundedMsgs[i];
         const msgId = `m-${String(i).padStart(5, '0')}`;
-        const ref = doc(db, 'users', params.uid, 'projects', cloudProjectId, 'messages', msgId);
+        const ref = doc(firestore, 'users', params.uid, 'projects', cloudProjectId, 'messages', msgId);
         msgBatch.set(ref, {
           ownerId: params.uid,
           projectId: cloudProjectId,
@@ -254,10 +265,11 @@ export async function pullProjectFromCloud(
   uid: string,
   cloudProjectId: string
 ): Promise<PulledCloudProject> {
+  const firestore = requireDb();
   const safeId = sanitizeCloudId(cloudProjectId, 'proj');
   const projPath = `users/${uid}/projects/${safeId}`;
   try {
-    const projSnap = await getDoc(doc(db, 'users', uid, 'projects', safeId));
+    const projSnap = await getDoc(doc(firestore, 'users', uid, 'projects', safeId));
     if (!projSnap.exists()) {
       throw new Error('Cloud project not found.');
     }
@@ -265,7 +277,7 @@ export async function pullProjectFromCloud(
     const updatedTs = pData.updatedAt as { toMillis?: () => number } | undefined;
 
     const filesQ = query(
-      collection(db, 'users', uid, 'projects', safeId, 'files'),
+      collection(firestore, 'users', uid, 'projects', safeId, 'files'),
       where('ownerId', '==', uid),
       limit(MAX_SYNC_FILES_PER_PROJECT)
     );
@@ -283,7 +295,7 @@ export async function pullProjectFromCloud(
     }
 
     const msgsQ = query(
-      collection(db, 'users', uid, 'projects', safeId, 'messages'),
+      collection(firestore, 'users', uid, 'projects', safeId, 'messages'),
       where('ownerId', '==', uid),
       limit(MAX_SYNC_MESSAGES_PER_PROJECT)
     );
@@ -320,26 +332,27 @@ export async function pullProjectFromCloud(
 }
 
 export async function deleteCloudProject(uid: string, cloudProjectId: string): Promise<void> {
+  const firestore = requireDb();
   const safeId = sanitizeCloudId(cloudProjectId, 'proj');
   const projPath = `users/${uid}/projects/${safeId}`;
   try {
     const filesQ = query(
-      collection(db, 'users', uid, 'projects', safeId, 'files'),
+      collection(firestore, 'users', uid, 'projects', safeId, 'files'),
       where('ownerId', '==', uid),
       limit(MAX_SYNC_FILES_PER_PROJECT)
     );
     const msgsQ = query(
-      collection(db, 'users', uid, 'projects', safeId, 'messages'),
+      collection(firestore, 'users', uid, 'projects', safeId, 'messages'),
       where('ownerId', '==', uid),
       limit(MAX_SYNC_MESSAGES_PER_PROJECT)
     );
     const [filesSnap, msgsSnap] = await Promise.all([getDocs(filesQ), getDocs(msgsQ)]);
 
-    const batch = writeBatch(db);
+    const batch = writeBatch(firestore);
     filesSnap.docs.forEach((d) => batch.delete(d.ref));
     msgsSnap.docs.forEach((d) => batch.delete(d.ref));
     await batch.commit();
-    await deleteDoc(doc(db, 'users', uid, 'projects', safeId));
+    await deleteDoc(doc(firestore, 'users', uid, 'projects', safeId));
 
     try {
       localStorage.removeItem(`${MANIFEST_PREFIX}${uid}:${safeId}`);

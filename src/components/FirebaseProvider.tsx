@@ -12,10 +12,12 @@ import {
   db,
   googleProvider,
   handleFirestoreError,
+  isFirebaseConfigured,
   testConnection,
 } from '../lib/firebase';
 
 interface FirebaseContextValue {
+  cloudConfigured: boolean;
   authReady: boolean;
   user: User | null;
   authBusy: boolean;
@@ -28,7 +30,7 @@ interface FirebaseContextValue {
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
 
 async function ensureUserProfile(user: User): Promise<void> {
-  if (!user.emailVerified) return;
+  if (!db || !user.emailVerified) return;
   const userPath = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   try {
@@ -62,12 +64,17 @@ async function ensureUserProfile(user: User): Promise<void> {
 }
 
 export function FirebaseProvider({ children }: { children: ReactNode }) {
-  const [authReady, setAuthReady] = useState(false);
+  const [authReady, setAuthReady] = useState(!isFirebaseConfigured);
   const [user, setUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!isFirebaseConfigured || !auth) {
+      setAuthReady(true);
+      setUser(null);
+      return;
+    }
     void testConnection();
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
@@ -80,6 +87,10 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const signInWithGoogle = async (): Promise<boolean> => {
+    if (!auth || !googleProvider) {
+      setAuthError('Cloud Sync is not configured in this build.');
+      return false;
+    }
     setAuthBusy(true);
     setAuthError(null);
     try {
@@ -104,6 +115,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   };
 
   const signOutUser = async (): Promise<void> => {
+    if (!auth) return;
     setAuthBusy(true);
     setAuthError(null);
     try {
@@ -118,6 +130,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   return (
     <FirebaseContext.Provider
       value={{
+        cloudConfigured: isFirebaseConfigured,
         authReady,
         user,
         authBusy,
