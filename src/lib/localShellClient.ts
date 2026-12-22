@@ -783,6 +783,40 @@ export async function runLocalShellAgentTurn(options: {
             resultStr = JSON.stringify(list);
             break;
           }
+          case 'build_project': {
+            const buildCmd =
+              existingMemory.buildCommand?.trim() ||
+              (files.some((f) => f.path === 'package.json') ? 'npm run build' : '');
+            if (!buildCmd) {
+              resultStr = JSON.stringify({
+                ok: false,
+                error: 'No buildCommand configured and no package.json found. Pass or run your build command via run_command.',
+              });
+              isError = true;
+              break;
+            }
+            const exec = await localShellExec(buildCmd, undefined, { projectId, timeoutSec: 180 });
+            callbacks.onTerminalEntry({ command: buildCmd, ...exec });
+            callbacks.onFilesChanged();
+            isError = exec.exitCode !== 0;
+            resultStr = JSON.stringify({ command: buildCmd, ...exec });
+            break;
+          }
+          case 'check_diagnostics': {
+            const list = await localShellListFiles(projectId);
+            const hasTs = list.some((f) => f.path === 'tsconfig.json');
+            const hasPy = list.some((f) => f.path.endsWith('.py'));
+            const cmd = hasTs
+              ? 'npx --no-install tsc --noEmit'
+              : hasPy
+                ? 'python3 -m compileall -q .'
+                : 'node --version';
+            const exec = await localShellExec(cmd, undefined, { projectId, timeoutSec: 60 });
+            callbacks.onTerminalEntry({ command: cmd, ...exec });
+            isError = exec.exitCode !== 0;
+            resultStr = JSON.stringify({ ok: exec.exitCode === 0, command: cmd, ...exec });
+            break;
+          }
           case 'check_preview': {
             const list = await localShellListFiles(projectId);
             const hasIndex = list.some(

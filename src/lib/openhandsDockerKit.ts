@@ -30,17 +30,18 @@ volumes:
 const ENV_EXAMPLE = `# Free OpenHands Self-Hosted Operator (no OpenHands API key required)
 # Copy this file to .env and pick ANY AI provider supported by LiteLLM.
 
-# Example free-tier / budget Google Gemini models:
-#   gemini/gemini-3.5-flash-lite  (fastest, highest free-tier usage)
-#   gemini/gemini-helium          (balanced coding & reasoning)
+# Example Cloudflare Workers AI models (set LLM_BASE_URL to your Cloudflare /ai/v1 endpoint):
+#   openai/@cf/zai-org/glm-4.7-flash          (primary agentic coding model)
+#   openai/@cf/ibm-granite/granite-4.0-h-micro (fallback tool-calling model)
 # Other LiteLLM providers:
 #   anthropic/claude-sonnet-4-20250514
 #   openai/gpt-4.1
 #   deepseek/deepseek-chat
 #   openrouter/anthropic/claude-sonnet-4
 #   ollama/qwen2.5-coder:32b      (100% free local model)
-LLM_MODEL=gemini/gemini-3.5-flash-lite
-LLM_API_KEY=YOUR_MODEL_PROVIDER_KEY
+LLM_MODEL=openai/@cf/zai-org/glm-4.7-flash
+LLM_API_KEY=YOUR_CLOUDFLARE_API_TOKEN
+# LLM_BASE_URL=https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1
 
 # Optional: if using Ollama locally, uncomment:
 # LLM_BASE_URL=http://host.docker.internal:11434

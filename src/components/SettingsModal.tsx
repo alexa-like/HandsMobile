@@ -201,21 +201,23 @@ export function SettingsModal({
       const res = await fetch(target);
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        geminiConfigured?: boolean;
+        cloudflareConfigured?: boolean;
+        primaryModel?: string;
+        fallbackModel?: string;
         service?: string;
       };
       if (!res.ok || !data.ok) {
         setBackendStatus({
           ok: false,
-          message: `Backend returned HTTP ${res.status}. Make sure the AI Studio app is published and reachable.`,
+          message: `Backend returned HTTP ${res.status}. Make sure the backend server is running and reachable.`,
         });
         return;
       }
       setBackendStatus({
-        ok: Boolean(data.geminiConfigured),
-        message: data.geminiConfigured
-          ? 'Connected to HandsMobile AI Backend — Google AI is ready.'
-          : 'Reached backend server, but GEMINI_API_KEY is not configured on that server.',
+        ok: Boolean(data.cloudflareConfigured),
+        message: data.cloudflareConfigured
+          ? `Connected to HandsMobile AI Backend — Cloudflare Workers AI ready (${data.primaryModel || '@cf/zai-org/glm-4.7-flash'}).`
+          : 'Reached backend server, but CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN are not configured on that server.',
       });
     } catch {
       setBackendStatus({
@@ -799,7 +801,7 @@ export function SettingsModal({
                 <div>
                   <label htmlFor="settings-backend-url" className="flex items-center gap-1.5 text-xs font-medium text-[#334155] mb-1.5">
                     <Server className="w-3.5 h-3.5 text-[#1D4ED8]" aria-hidden="true" />
-                    <span>Deployed AI Studio Backend URL (for Google AI in APK)</span>
+                    <span>Deployed Backend URL (for Cloudflare Workers AI in APK)</span>
                   </label>
                   <div className="flex items-center gap-2">
                     <input
@@ -823,7 +825,7 @@ export function SettingsModal({
                     </button>
                   </div>
                   <p className="mt-1 text-[11px] text-[#64748B]">
-                    Publish this app in AI Studio to get your HTTPS backend URL, then paste it here inside the Android APK so Google AI works safely without exposing keys.
+                    Deploy this backend with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, then paste its HTTPS URL here inside the Android APK so keys stay server-side.
                   </p>
                   {backendStatus && (
                     <div

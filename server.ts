@@ -22,6 +22,19 @@ import {
 } from './src/lib/workspaceSandbox.ts';
 import { runAgentStep, runCodingAgent, type AgentHistoryMessage } from './src/lib/agentRunner.ts';
 import {
+  buildCloudWorkspace,
+  findStaticHtmlEntry,
+  renderBuildErrorHtml,
+  renderProjectPreviewHtml,
+  resolveBuildEntry,
+} from './src/lib/workspaceBuilder.ts';
+import {
+  DEFAULT_CF_FALLBACK_MODEL,
+  DEFAULT_CF_PRIMARY_MODEL,
+  getCloudflareConfig,
+  isCloudflareAiConfigured,
+} from './src/lib/cloudflareAi.ts';
+import {
   evaluateGithubReleases,
   normalizeGithubRepo,
   parseGithubExpandedAssetsHtml,
@@ -214,11 +227,15 @@ async function createServer() {
   });
 
   app.get('/api/backend/status', (_req, res) => {
+    const cfConfig = getCloudflareConfig();
     res.json({
       ok: true,
       service: 'HandsMobile AI Backend',
+      provider: 'cloudflare-workers-ai',
       version: getCurrentVersion(),
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      cloudflareConfigured: isCloudflareAiConfigured(),
+      primaryModel: cfConfig?.primaryModel ?? DEFAULT_CF_PRIMARY_MODEL,
+      fallbackModel: cfConfig?.fallbackModel ?? DEFAULT_CF_FALLBACK_MODEL,
       githubRepo: detectServerGithubRepo(),
       mode: process.env.NODE_ENV === 'production' ? 'production-backend' : 'development',
     });
@@ -1120,8 +1137,8 @@ async function createServer() {
     }
   });
 
-  // Live sandboxed browser preview serving generated workspace files
-  const servePreview = (req: express.Request, res: express.Response) => {
+  // Live sandboxed browser preview serving ANY framework (React, Vue, Preact, Solid, TS, HTML roots, or project card)
+  const servePreview = async (req: express.Request, res: express.Response) => {
     const { projectId } = req.params;
     if (!isValidProjectId(projectId)) {
       res.status(400).send('Invalid project ID');
@@ -1130,36 +1147,69 @@ async function createServer() {
 
     const wildcard = (req.params as Record<string, string>)[0] || '';
     const relPath = wildcard.trim() || 'index.html';
+    const isRootRequest = !wildcard.trim() || relPath === 'index.html';
 
     try {
       const dir = ensureWorkspaceDir(projectId);
+      const allPaths = listWorkspaceFiles(dir).map((f) => f.path);
+      const buildMeta = resolveBuildEntry(dir, allPaths);
+      const isBundledProject = Boolean(buildMeta.entry);
+
+      if (isBundledProject && isRootRequest) {
+        const buildRes = await buildCloudWorkspace(dir);
+        if (!buildRes.ok) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(200).type('text/html').send(renderBuildErrorHtml(buildRes));
+          return;
+        }
+      }
+
+      const staticEntry = !isBundledProject ? findStaticHtmlEntry(allPaths) : null;
+      const staticRootDir =
+        staticEntry && staticEntry.includes('/')
+          ? staticEntry.slice(0, staticEntry.lastIndexOf('/'))
+          : '';
+
       let fullPath = resolveSafeWorkspacePath(dir, relPath);
+      if (isBundledProject) {
+        const distCandidate = resolveSafeWorkspacePath(dir, path.join('dist', relPath));
+        if (fs.existsSync(distCandidate) && fs.statSync(distCandidate).isFile()) {
+          fullPath = distCandidate;
+        }
+      } else if (staticRootDir) {
+        const rootCandidate = resolveSafeWorkspacePath(dir, path.join(staticRootDir, relPath));
+        if (fs.existsSync(rootCandidate) && fs.statSync(rootCandidate).isFile()) {
+          fullPath = rootCandidate;
+        }
+      }
+
       if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
         if (!path.extname(relPath)) {
-          const rootIndex = resolveSafeWorkspacePath(dir, 'index.html');
-          const distIndex = resolveSafeWorkspacePath(dir, 'dist/index.html');
-          if (fs.existsSync(rootIndex) && fs.statSync(rootIndex).isFile()) {
-            fullPath = rootIndex;
-          } else if (fs.existsSync(distIndex) && fs.statSync(distIndex).isFile()) {
-            fullPath = distIndex;
+          const fallbackEntry = isBundledProject
+            ? 'dist/index.html'
+            : staticEntry ?? findStaticHtmlEntry(listWorkspaceFiles(dir).map((f) => f.path));
+          if (fallbackEntry) {
+            const candidate = resolveSafeWorkspacePath(dir, fallbackEntry);
+            if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+              fullPath = candidate;
+            }
           }
         }
       }
       if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
-        const isRootRequest = !wildcard.trim() || relPath === 'index.html';
         if (isRootRequest) {
-          const projectFiles = listWorkspaceFiles(dir);
-          const heading = projectFiles.length === 0 ? 'Workspace is empty' : 'No web preview entry yet';
-          const body =
-            projectFiles.length === 0
-              ? 'Ask the agent to build anything in the best language or framework for your goal.'
-              : `This project has ${projectFiles.length} file${projectFiles.length === 1 ? '' : 's'} with no built <code>index.html</code> or <code>dist/index.html</code>. Open <strong>Code</strong> or <strong>Terminal</strong> to inspect or run it.`;
-          res
-            .status(200)
-            .type('text/html')
-            .send(
-              `<!doctype html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/><title>${heading}</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a"><main style="max-width:440px;text-align:center"><h1 style="font-size:18px;font-weight:600;margin:0 0 8px">${heading}</h1><p style="font-size:13px;line-height:1.6;color:#475569;margin:0">${body}</p></main></body></html>`
-            );
+          if (allPaths.length === 0) {
+            res
+              .status(200)
+              .type('text/html')
+              .send(
+                '<!doctype html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/><title>Workspace is empty</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a"><main style="max-width:440px;text-align:center"><h1 style="font-size:18px;font-weight:600;margin:0 0 8px">Workspace is empty</h1><p style="font-size:13px;line-height:1.6;color:#475569;margin:0">Ask the agent to build anything in the best language or framework for your goal.</p></main></body></html>'
+              );
+            return;
+          }
+          const cardHtml = await renderProjectPreviewHtml(dir);
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(200).type('text/html').send(cardHtml);
           return;
         }
         res.status(404).type('text/html').send('<!doctype html><html><body style="font-family:system-ui;padding:24px;color:#475569">Preview asset not found.</body></html>');
@@ -1175,7 +1225,7 @@ async function createServer() {
         res.send(injectPreviewErrorBridge(html, projectId));
         return;
       }
-      if (ext === '.js' || ext === '.mjs') {
+      if (['.js', '.mjs', '.css', '.json', '.svg', '.woff', '.woff2'].includes(ext)) {
         res.setHeader('Access-Control-Allow-Origin', 'null');
       }
       fs.createReadStream(fullPath).pipe(res);
@@ -1188,7 +1238,8 @@ async function createServer() {
   app.get('/preview/:projectId/*', servePreview);
 
   const renderBackendStatusPage = (_req: express.Request, res: express.Response) => {
-    const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const cfReady = isCloudflareAiConfigured();
+    const cfConfig = getCloudflareConfig();
     const version = getCurrentVersion();
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html>
@@ -1213,14 +1264,14 @@ async function createServer() {
 </head>
 <body>
   <main class="card">
-    <div class="badge ${geminiReady ? 'ok' : 'warn'}">${geminiReady ? 'Google AI Backend Ready' : 'GEMINI_API_KEY Not Set'}</div>
+    <div class="badge ${cfReady ? 'ok' : 'warn'}">${cfReady ? 'Cloudflare Workers AI Ready' : 'Cloudflare Workers AI Keys Not Set'}</div>
     <h1>HandsMobile AI Backend</h1>
-    <p>This deployment serves the Google AI agent, isolated app workspaces, live preview, web search, and update endpoints for the <strong>HandsMobile Android APK</strong>.</p>
+    <p>This deployment serves the Cloudflare Workers AI agent (<code>${cfConfig?.primaryModel ?? DEFAULT_CF_PRIMARY_MODEL}</code> with fallback <code>${cfConfig?.fallbackModel ?? DEFAULT_CF_FALLBACK_MODEL}</code>), isolated app workspaces, live preview, web search, and update endpoints for the <strong>HandsMobile Android APK</strong>.</p>
     <div class="url-box">
       <span id="backend-origin" style="flex:1"></span>
       <button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(location.origin).then(()=>{this.textContent='Copied!'})">Copy URL</button>
     </div>
-    <p style="font-size:12px">Open <strong>HandsMobile</strong> on your Android phone &rarr; <strong>Settings</strong> &rarr; paste this URL as your <strong>Backend Server URL</strong> (or set <code>HANDSMOBILE_BACKEND_URL</code> in GitHub repository variables).</p>
+    <p style="font-size:12px">Set <code>CLOUDFLARE_ACCOUNT_ID</code> and <code>CLOUDFLARE_API_TOKEN</code> on this server, then paste this URL into <strong>Settings</strong> inside the Android APK.</p>
     <div class="meta">
       <span>API v${version}</span>
       <a href="/api/backend/status">JSON Status</a>

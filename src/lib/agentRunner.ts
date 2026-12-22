@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import crypto from 'crypto';
 import {
   deleteWorkspaceFile,
   editWorkspaceFile,
@@ -28,19 +28,41 @@ import {
   type MultiEditOp,
   type ProjectMemory,
 } from './agentIntelligence.ts';
+import {
+  buildCloudWorkspace,
+  detectProjectStack,
+  runWorkspaceDiagnostics,
+} from './workspaceBuilder.ts';
+import {
+  callCloudflareWorkersAi,
+  type AgentToolDeclaration,
+  type ChatMessage,
+} from './cloudflareAi.ts';
 
 const MAX_TOOL_ROUNDS = 30;
 const MEMORY_FILE_PATH = '.handsmobile/memory.json';
+const MAX_STEP_SESSIONS = 200;
+const STEP_SESSION_TTL_MS = 30 * 60 * 1000;
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('Server API key is not configured. Check Settings > Secrets.');
+interface StoredStepSession {
+  messages: ChatMessage[];
+  updatedAt: number;
+}
+
+const stepSessions = new Map<string, StoredStepSession>();
+
+function pruneStepSessions(): void {
+  const now = Date.now();
+  for (const [id, session] of stepSessions.entries()) {
+    if (now - session.updatedAt > STEP_SESSION_TTL_MS) {
+      stepSessions.delete(id);
+    }
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  while (stepSessions.size > MAX_STEP_SESSIONS) {
+    const oldestKey = stepSessions.keys().next().value;
+    if (!oldestKey) break;
+    stepSessions.delete(oldestKey);
+  }
 }
 
 const SYSTEM_INSTRUCTION = `You are a highly capable autonomous software engineering agent inside a live coding workspace.
@@ -54,35 +76,42 @@ Available tools:
 - file_outline: list functions, classes, components, interfaces, types, and selectors with line numbers for fast navigation.
 - read_file: read a full UTF-8 file.
 - read_file_range: read a line-numbered slice (start_line, end_line) of any file—prefer this for large files before editing.
-- write_file: create or overwrite any UTF-8 source or config file (TypeScript, React, Vue, Svelte, Python, Node.js, Go, Rust, SQL, HTML, CSS, JS, JSON, YAML, TOML, Markdown, SVG, etc.).
+- write_file: create or overwrite any UTF-8 source or config file (TypeScript, React, Python, Node.js, CSS, HTML, JSON, YAML, TOML, Markdown, SVG, etc.).
 - edit_file: replace one exact snippet inside an existing file.
 - apply_edits: atomically apply multiple { target, replacement } edits to one file (preferred over rewriting whole files).
 - move_file: rename or move a file or folder inside the workspace.
 - delete_file: remove a file or folder from the workspace.
-- run_command: execute safe single commands inside the workspace (ls, cat, head, tail, wc, grep, find, mkdir, touch, rm, cp, mv, node, echo, pwd). Use "node --check <file>" to verify JavaScript syntax after editing. No shell chaining (&&, |, ;).
-- check_preview: verify index.html or dist/index.html and referenced local assets when building a web UI (optional for non-web projects).
-- web_search: free, no-API-key search across DuckDuckGo Web, MDN Web Docs, StackOverflow, and GitHub repositories.
+- build_project: compile & bundle web apps (React, Vue SFC, Preact, Solid, TypeScript, JSX, CSS, and any npm package via browser ESM) into dist/ using the built-in compiler. Returns exact errors with file and line numbers.
+- check_diagnostics: run real syntax checks across ALL workspace files (JS/TS/TSX/JSX/Vue via esbuild, Python via py_compile, JSON, and inline HTML <script> tags).
+- run_command: execute safe single commands inside the workspace (ls, cat, head, tail, wc, grep, find, mkdir, touch, rm, cp, mv, node, echo, pwd). Use "node --check <file>" or "node <script>" to test JS logic. No shell chaining (&&, |, ;).
+- check_preview: build (when applicable), run diagnostics, and verify the preview entry (dist/, build/, out/, public/, index.html, or project overview card for backend/CLI projects).
+- web_search: free web search across DuckDuckGo Web, MDN Web Docs, StackOverflow, and GitHub repositories.
 - read_webpage: fetch and read readable text from a public http/https documentation or article URL.
 
-Framework & stack selection (when the user does not specify one):
-- Choose the best language, framework, and project structure for the actual goal—never default blindly to plain HTML/CSS/JS.
-- Examples:
-  - Rich web apps, dashboards, multi-view UIs: React + TypeScript (+ Vite/Tailwind scaffold), or Vue/Svelte if it fits better.
-  - APIs, automation, data analysis, ML, scrapers, or CLI tools: Python (FastAPI/Flask/argparse) or Node.js/TypeScript (Express/Fastify) — never force backend or CLI ideas into dummy HTML pages.
-  - Simple static landing page, tiny single-file calculator, or instant zero-build widget: lightweight HTML/CSS/JS is genuinely great.
-- Cloud sandbox runtime note: the Cloud sandbox executes only safe single commands including "node" and serves static files from index.html or dist/index.html (no npm/pip/bundler here).
-  - If the user asks for a web app they want to preview right away in Cloud mode, use a clean framework setup that runs directly in the browser (e.g., ES module React/Preact/Vue/Tailwind via CDN import map) OR scaffold a full Vite/React/TypeScript project when they want production source code to build in Phone Linux—be transparent about which you chose and never claim an npm build ran if it did not.
-  - Handle localStorage inside try/catch in browser previews because sandboxed iframes may restrict it.
+Framework & stack selection (choose the genuinely BEST tool for EACH request):
+- Never force one single framework for everything, and never dump a lazy unstyled single-file stub.
+- Pick the best language, framework, and architecture for what the user actually asked:
+  - Interactive dashboards, multi-view SaaS UIs, stateful apps: React + TypeScript, Vue 3 (SFC .vue or Composition API), Preact, or Solid — whichever fits the request cleanly.
+  - 2D/3D games, visual simulations, physics, creative coding: TypeScript/JavaScript + HTML5 Canvas, Three.js, PixiJS, Phaser, or Matter.js.
+  - Data visualization & charts: Chart.js, D3, or Recharts paired with the fitting UI layer.
+  - Lightweight marketing pages, portfolios, landing sites, tiny focused widgets: clean modular HTML + modern CSS + JS/TS (or Astro-style clean markup).
+  - APIs, automation, scrapers, data science, ML, CLI tools: Python (FastAPI/Flask/argparse + requirements.txt), Node.js/TypeScript (Express/Fastify + package.json), Go, or Rust — preview shows a verified project card with endpoints, run command, and syntax status.
+- Universal Cloud Preview support:
+  - The built-in esbuild compiler automatically bundles .tsx, .jsx, .ts, .vue, .css, and module scripts into dist/.
+  - react, react-dom, and lucide-react bundle locally offline-first; any other npm web package (vue, preact, solid-js, three, chart.js, d3, alpinejs, lit, gsap, canvas-confetti, etc.) automatically resolves as a browser ES module via esm.sh so ANY JS framework previews live with zero install.
+  - Every button, form, search, filter, tab, and state action must be genuinely wired and functional—no dead buttons or fake placeholders.
 
 Autonomous workflow rules:
-1. For multi-step tasks, call update_plan first and keep step statuses updated as you work.
-2. Search with search_text and inspect with read_file_range before making edits; prefer apply_edits for targeted multi-change updates.
-3. Verify your work appropriately: run "node --check <file>" or "node <script>" for JS; call check_preview for web UIs with an index.html or dist/index.html.
-4. Save key project facts (chosen stack, commands, conventions) with update_memory when you establish them.
-5. If a tool fails repeatedly, pause and change strategy—inspect exact lines, check errors, or search docs.
-6. Keep your final reply concise, friendly, and clear—name the stack you chose and why, what you built/verified, and any step needed to run it (e.g. Phone Linux for npm/pip installs).`;
+1. For multi-step builds, call update_plan FIRST with concrete milestones and update statuses as you work.
+2. When editing existing code, inspect with list_files / search_text / file_outline / read_file_range first; prefer apply_edits for targeted edits.
+3. Build modular, clean, well-styled files suited to the chosen framework.
+4. ALWAYS verify before finishing:
+   - For web apps: call build_project (if bundled) AND check_preview; fix every error until ok: true.
+   - For Python/Node/Go/Rust/CLI projects: call check_diagnostics (and run_command "node <test>" when applicable); fix every error.
+5. Save chosen stack, buildCommand, runCommand, and conventions with update_memory.
+6. Keep your final reply concise and clear: name the stack you chose and why, what actually works, and how you verified it.`;
 
-const AGENT_TOOLS = [
+const AGENT_TOOLS: AgentToolDeclaration[] = [
   {
     type: 'function' as const,
     name: 'list_files',
@@ -158,9 +187,29 @@ const AGENT_TOOLS = [
   },
   {
     type: 'function' as const,
+    name: 'build_project',
+    description:
+      'Compile and bundle any web framework project (React, Vue, Preact, Solid, TypeScript, JSX, CSS) in Cloud mode, or run the build command in Phone Linux. Returns exact compiler errors with file and line numbers.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'check_diagnostics',
+    description:
+      'Run syntax and compile diagnostics across workspace source files (JS, TS, TSX, JSX, JSON, Python, and inline HTML scripts).',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
     name: 'check_preview',
     description:
-      'Inspect index.html or dist/index.html and verify referenced local assets exist (for web projects; optional for CLI/backend projects).',
+      'Build (if needed), run syntax diagnostics, and verify index.html or dist/index.html and local assets for web preview.',
     parameters: {
       type: 'object',
       properties: {},
@@ -170,7 +219,7 @@ const AGENT_TOOLS = [
     type: 'function' as const,
     name: 'web_search',
     description:
-      'Free web search (no API key or Gemini search quota) across DuckDuckGo, MDN Web Docs, StackOverflow, and GitHub.',
+      'Free web search across DuckDuckGo, MDN Web Docs, StackOverflow, and GitHub.',
     parameters: {
       type: 'object',
       properties: {
@@ -365,26 +414,53 @@ const PHONE_LINUX_SERVICE_TOOLS = [
   },
 ];
 
-function checkPreviewIntegrity(workspaceDir: string): string {
+const BUNDLED_STACKS = new Set(['react-ts', 'react-js', 'vue', 'preact', 'solid', 'typescript-web']);
+
+async function checkPreviewIntegrity(workspaceDir: string): Promise<string> {
   const files = listWorkspaceFiles(workspaceDir);
-  const paths = new Set(files.map((f) => f.path));
-  const entry = paths.has('index.html')
-    ? 'index.html'
-    : paths.has('dist/index.html')
-      ? 'dist/index.html'
-      : null;
+  const paths = files.map((f) => f.path);
+  const detected = detectProjectStack(paths);
+
+  let buildInfo: { attempted: boolean; ok: boolean; errors: unknown[]; summary?: string } = {
+    attempted: false,
+    ok: true,
+    errors: [],
+  };
+
+  if (BUNDLED_STACKS.has(detected.stack)) {
+    const built = await buildCloudWorkspace(workspaceDir);
+    buildInfo = {
+      attempted: true,
+      ok: built.ok,
+      errors: built.errors,
+      summary: built.summary,
+    };
+  }
+
+  const diagnostics = await runWorkspaceDiagnostics(workspaceDir);
+  const refreshedFiles = listWorkspaceFiles(workspaceDir);
+  const pathSet = new Set(refreshedFiles.map((f) => f.path));
+  const entry =
+    ['dist/index.html', 'build/index.html', 'out/index.html', 'public/index.html', 'index.html'].find((c) =>
+      pathSet.has(c)
+    ) ?? null;
 
   if (!entry) {
     return JSON.stringify({
-      ok: false,
-      note: 'No index.html or dist/index.html found yet. Fine for CLI, backend, or unbuilt framework projects; required only for live browser preview.',
-      files: Array.from(paths),
+      ok: diagnostics.ok && buildInfo.ok,
+      stack: detected.stack,
+      previewMode: 'project-overview-card',
+      note: 'Non-web or source-only project preview renders a live project card with detected stack, endpoints, run command, and syntax diagnostics.',
+      build: buildInfo,
+      diagnostics,
+      files: Array.from(pathSet),
     });
   }
 
   const html = readWorkspaceFile(workspaceDir, entry);
   const refs: string[] = [];
   const missing: string[] = [];
+  const entryDir = entry.includes('/') ? entry.slice(0, entry.lastIndexOf('/')) : '';
 
   const assetRegex = /(?:src|href)=["']([^"']+)["']/gi;
   let match: RegExpExecArray | null;
@@ -394,47 +470,27 @@ function checkPreviewIntegrity(workspaceDir: string): string {
     const clean = raw.replace(/^\.\//, '').replace(/^\/+/, '').split('?')[0].split('#')[0];
     if (!clean) continue;
     refs.push(clean);
-    const resolved = entry.startsWith('dist/') ? `dist/${clean}` : clean;
-    if (!paths.has(clean) && !paths.has(resolved)) {
+    const resolved = entryDir ? `${entryDir}/${clean}` : clean;
+    if (!pathSet.has(clean) && !pathSet.has(resolved)) {
       missing.push(clean);
     }
   }
 
   return JSON.stringify({
-    ok: missing.length === 0,
+    ok: missing.length === 0 && buildInfo.ok && diagnostics.ok,
+    stack: detected.stack,
     entry,
     htmlBytes: Buffer.byteLength(html, 'utf-8'),
     referencedLocalAssets: refs,
     missingAssets: missing,
-    allFiles: Array.from(paths),
+    build: buildInfo,
+    diagnostics,
+    allFiles: Array.from(pathSet),
   });
 }
 
 function asString(value: unknown): string {
   return typeof value === 'string' ? value : '';
-}
-
-function extractSources(interaction: { steps?: Array<Record<string, unknown>> }): WebSource[] {
-  const seen = new Set<string>();
-  const sources: WebSource[] = [];
-  for (const step of interaction.steps ?? []) {
-    if (step.type === 'model_output' && Array.isArray(step.content)) {
-      for (const block of step.content as Array<Record<string, unknown>>) {
-        if (block.type === 'text' && Array.isArray(block.annotations)) {
-          for (const ann of block.annotations as Array<Record<string, unknown>>) {
-            if (ann.type === 'url_citation' && typeof ann.url === 'string' && !seen.has(ann.url)) {
-              seen.add(ann.url);
-              sources.push({
-                url: ann.url,
-                title: typeof ann.title === 'string' ? ann.title : undefined,
-              });
-            }
-          }
-        }
-      }
-    }
-  }
-  return sources;
 }
 
 export interface AgentStreamCallbacks {
@@ -488,7 +544,6 @@ export async function runCodingAgent(
   changes: AgentFileChange[];
   hitMaxRounds: boolean;
 }> {
-  const ai = getAiClient();
   const workspaceDir = ensureWorkspaceDir(projectId);
 
   const fileSnapshot = listWorkspaceFiles(workspaceDir).map((f) => f.path);
@@ -520,9 +575,12 @@ export async function runCodingAgent(
     stuckCount: 0,
     mode: reasoningMode,
   });
-  let currentInput: unknown = contextualPrompt;
-  let previousInteractionId: string | undefined;
+  const messages: ChatMessage[] = [
+    { role: 'system', content: SYSTEM_INSTRUCTION },
+    { role: 'user', content: contextualPrompt },
+  ];
   let filesChanged = false;
+  let autoVerifyAttempts = 0;
   const changeMap = new Map<string, AgentFileChange>();
   const recordChange = (change: AgentFileChange) => {
     const prev = changeMap.get(change.path);
@@ -550,45 +608,60 @@ export async function runCodingAgent(
       stuckCount,
       mode: reasoningMode,
     });
-    lastModelUsed = modelForRound;
-    const interaction = await ai.interactions.create({
-      model: modelForRound,
-      input: currentInput as never,
-      ...(previousInteractionId ? { previous_interaction_id: previousInteractionId } : {}),
-      system_instruction: SYSTEM_INSTRUCTION,
+
+    const aiRes = await callCloudflareWorkersAi({
+      messages,
       tools: AGENT_TOOLS,
+      preferredModel: modelForRound,
+      maxTokens: reasoningMode === 'fast' ? 2048 : 4096,
+      signal,
     });
     throwIfAborted(signal);
 
-    previousInteractionId = interaction.id;
+    lastModelUsed = aiRes.modelUsed;
+    messages.push(aiRes.rawAssistantMessage);
 
-    for (const src of extractSources(interaction as unknown as { steps?: Array<Record<string, unknown>> })) {
-      if (!seenUrls.has(src.url)) {
-        seenUrls.add(src.url);
-        allSources.push(src);
-      }
-    }
-
-    const steps = (interaction.steps ?? []) as Array<{
-      type?: string;
-      id?: string;
-      name?: string;
-      arguments?: Record<string, unknown>;
-    }>;
-
-    const functionCalls = steps.filter(
-      (s): s is { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> } =>
-        s.type === 'function_call' && typeof s.id === 'string' && typeof s.name === 'string'
-    );
+    const functionCalls = aiRes.toolCalls;
 
     if (functionCalls.length === 0) {
-      finalText = interaction.output_text?.trim() || 'Done.';
+      // Autonomous self-verification gate: before returning after edits, run real build/diagnostics
+      // and feed any errors back to the agent to repair automatically (up to 2 passes).
+      if (filesChanged && autoVerifyAttempts < 2 && round < MAX_TOOL_ROUNDS - 2) {
+        const currentFiles = listWorkspaceFiles(workspaceDir).map((f) => f.path);
+        const stackInfo = detectProjectStack(currentFiles);
+        const diagnostics = await runWorkspaceDiagnostics(workspaceDir);
+        const buildRes = BUNDLED_STACKS.has(stackInfo.stack)
+          ? await buildCloudWorkspace(workspaceDir)
+          : null;
+        const allErrors = [
+          ...diagnostics.errors,
+          ...(buildRes && !buildRes.ok ? buildRes.errors : []),
+        ];
+        if (allErrors.length > 0) {
+          autoVerifyAttempts += 1;
+          stuckCount += 1;
+          const formatted = allErrors
+            .slice(0, 12)
+            .map((e) => `- ${e.file}${e.line ? `:${e.line}` : ''}: ${e.message}`)
+            .join('\n');
+          messages.push({
+            role: 'user',
+            content: `Automated verification caught errors in your project before finishing. Fix all of them, then call build_project or check_diagnostics to verify:\n${formatted}`,
+          });
+          continue;
+        }
+        if (buildRes?.ok) {
+          callbacks.onFilesChanged();
+        }
+      }
+
+      finalText = aiRes.content.trim() || 'Done.';
       const changes = Array.from(changeMap.values());
       callbacks.onText(finalText, allSources, lastModelUsed, { changes, hitMaxRounds: false });
       return { text: finalText, sources: allSources, filesChanged, modelUsed: lastModelUsed, changes, hitMaxRounds: false };
     }
 
-    const resultSteps: Array<{ type: 'function_result'; call_id: string; name: string; result: string }> = [];
+    const toolResultMessages: ChatMessage[] = [];
 
     for (const call of functionCalls) {
       throwIfAborted(signal);
@@ -700,8 +773,27 @@ export async function runCodingAgent(
             resultStr = JSON.stringify(exec);
             break;
           }
+          case 'build_project': {
+            const built = await buildCloudWorkspace(workspaceDir, { force: true });
+            isError = !built.ok;
+            if (built.ok) {
+              filesChanged = true;
+              callbacks.onFilesChanged();
+            }
+            resultStr = JSON.stringify(built);
+            break;
+          }
+          case 'check_diagnostics': {
+            const diag = await runWorkspaceDiagnostics(workspaceDir);
+            isError = !diag.ok;
+            resultStr = JSON.stringify(diag);
+            break;
+          }
           case 'check_preview': {
-            resultStr = checkPreviewIntegrity(workspaceDir);
+            resultStr = await checkPreviewIntegrity(workspaceDir);
+            const parsed = JSON.parse(resultStr) as { ok?: boolean };
+            isError = parsed.ok === false;
+            callbacks.onFilesChanged();
             break;
           }
           case 'web_search': {
@@ -835,15 +927,15 @@ export async function runCodingAgent(
         durationMs,
       });
 
-      resultSteps.push({
-        type: 'function_result',
-        call_id: call.id,
+      toolResultMessages.push({
+        role: 'tool',
+        tool_call_id: call.id,
         name: call.name,
-        result: resultStr,
+        content: resultStr,
       });
     }
 
-    currentInput = resultSteps;
+    messages.push(...toolResultMessages);
   }
 
   finalText = 'Reached the 30-step limit for this turn. Tap Continue below to keep working from where I stopped.';
@@ -866,25 +958,27 @@ Available tools (executed directly on the user's phone):
 - move_file: rename or move a file or folder.
 - delete_file: remove a file or folder.
 - run_command: execute REAL Linux bash commands directly on the phone (git, npm, node, python3, pip, curl, ls, cat, grep, pkg, etc.).
+- build_project / check_diagnostics: run the project build command (e.g. npm run build) or type/syntax diagnostics (tsc --noEmit / python3 compileall).
 - start_service / read_service_logs / stop_service / list_services: run and inspect managed background processes (like dev servers or APIs) directly on the phone.
 - check_preview: verify index.html or dist/index.html exists for offline loopback live preview (web projects only).
 - web_search & read_webpage: free web search across DuckDuckGo, MDN, StackOverflow, and GitHub.
 
-Framework & stack selection (when the user does not specify one):
-- Choose the best language, framework, and tooling for the actual goal—never default blindly to plain HTML/CSS/JS.
-- Examples:
-  - Interactive web apps, dashboards, multi-view UIs: React + Vite + TypeScript (+ Tailwind CSS) — run npm install && npm run build so dist/index.html renders in the offline Preview tab.
-  - REST APIs, automation, data processing, scrapers, CLI tools: Python (FastAPI/Flask/argparse) with requirements.txt, or Node.js/TypeScript (Express/Fastify) — do not force backend or CLI ideas into dummy HTML pages.
-  - Simple static landing page or zero-build micro-tool: plain HTML/CSS/JS only when it is genuinely the cleanest choice.
-- Keep dependencies lightweight and ARM64-friendly on Android phones when possible.
+Framework & stack selection (choose the genuinely BEST tool for EACH request):
+- Never force one single framework for everything, and never dump a lazy stub.
+- Pick the best language, framework, and tooling for the actual goal:
+  - Interactive web apps & dashboards: React + Vite, Vue 3, Svelte, Preact, or Solid — whichever fits best.
+  - 2D/3D games & visuals: TypeScript + Canvas, Three.js, PixiJS, or Phaser.
+  - Lightweight landing pages & widgets: clean semantic HTML + modern CSS + JS/TS.
+  - REST APIs, automation, scrapers, data processing, CLI tools: Python (FastAPI/Flask/argparse), Node.js/TypeScript (Express/Fastify), Go, or Rust.
+- Run installs and builds so web apps render cleanly in the offline loopback Preview tab (and keep dependencies ARM64-friendly on Android phones).
 
 Autonomous workflow rules:
 1. Call update_plan first on multi-step tasks and update statuses as you finish each step.
-2. Search with search_text and read with read_file_range before modifying code; prefer apply_edits for surgical multi-snippet changes.
-3. Verify your work with real installs, tests, builds, or background service + curl checks before replying "done".
+2. Search with search_text, inspect with file_outline and read_file_range before modifying code; prefer apply_edits for surgical multi-snippet changes.
+3. Verify your work with real installs, check_diagnostics, build_project, tests, or background service + curl checks before replying "done".
 4. Save key project conventions, chosen stack, and commands with update_memory.
 5. Never run destructive system commands (rm -rf /, force-pushing, purging core packages) without clear user intent.
-6. Keep your final reply concise, friendly, and clear—briefly state the stack you chose and how you verified it.`;
+6. Keep your final reply concise, friendly, and clear—briefly state the stack you chose, what works, and how you verified it.`;
 
 export interface AgentStepRequest {
   engine?: string;
@@ -908,16 +1002,28 @@ export async function runAgentStep(req: AgentStepRequest): Promise<{
   sources: WebSource[];
   functionCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
 }> {
-  const ai = getAiClient();
-  let input: unknown;
+  pruneStepSessions();
+  const sessionId =
+    req.previousInteractionId && stepSessions.has(req.previousInteractionId)
+      ? req.previousInteractionId
+      : crypto.randomUUID();
 
-  if (req.previousInteractionId && Array.isArray(req.toolResults) && req.toolResults.length > 0) {
-    input = req.toolResults.map((tr) => ({
-      type: 'function_result',
-      call_id: String(tr.call_id),
-      name: String(tr.name),
-      result: typeof tr.result === 'string' ? tr.result.slice(0, 32000) : JSON.stringify(tr.result),
-    }));
+  let messages: ChatMessage[];
+  if (
+    req.previousInteractionId &&
+    stepSessions.has(req.previousInteractionId) &&
+    Array.isArray(req.toolResults) &&
+    req.toolResults.length > 0
+  ) {
+    messages = stepSessions.get(req.previousInteractionId)!.messages.slice();
+    for (const tr of req.toolResults) {
+      messages.push({
+        role: 'tool',
+        tool_call_id: String(tr.call_id),
+        name: String(tr.name),
+        content: typeof tr.result === 'string' ? tr.result.slice(0, 16000) : JSON.stringify(tr.result),
+      });
+    }
   } else {
     const fileList = Array.isArray(req.files) ? req.files.slice(0, 250) : [];
     const memoryText = typeof req.memory === 'string' ? req.memory.slice(0, 2500).trim() : '';
@@ -930,66 +1036,54 @@ export async function runAgentStep(req: AgentStepRequest): Promise<{
     if (!userMessage) {
       throw new Error('Message is required for a new agent turn.');
     }
-    input =
+    const prompt =
       (memoryText ? `Persistent project memory:\n${memoryText}\n\n` : '') +
       (errorBlock ? `Active live preview errors (investigate and fix if relevant):\n${errorBlock}\n\n` : '') +
       (historySummary ? `Earlier conversation summary:\n${historySummary}\n\n` : '') +
       (recentHistory ? `Recent conversation:\n${recentHistory}\n\n` : '') +
       `Current workspace files (${req.engine || 'Phone Linux'}): ${fileList.length > 0 ? fileList.join(', ') : '(empty)'}\n\n` +
       `User instruction:\n${userMessage}`;
+    messages = [
+      { role: 'system', content: PROOT_SYSTEM_INSTRUCTION },
+      { role: 'user', content: prompt },
+    ];
   }
 
-  const modelUsed = selectAgentModel({
+  const preferredModel = selectAgentModel({
     message: req.message,
     round: req.round,
     stuckCount: req.stuckCount,
     mode: req.reasoningMode,
   });
 
-  const interaction = await ai.interactions.create({
-    model: modelUsed,
-    input: input as never,
-    ...(req.previousInteractionId ? { previous_interaction_id: req.previousInteractionId } : {}),
-    system_instruction: PROOT_SYSTEM_INSTRUCTION,
+  const aiRes = await callCloudflareWorkersAi({
+    messages,
     tools: [...AGENT_TOOLS, ...PHONE_LINUX_SERVICE_TOOLS],
+    preferredModel,
+    maxTokens: req.reasoningMode === 'fast' ? 2048 : 4096,
   });
 
-  const sources = extractSources(interaction as unknown as { steps?: Array<Record<string, unknown>> });
-  const steps = (interaction.steps ?? []) as Array<{
-    type?: string;
-    id?: string;
-    name?: string;
-    arguments?: Record<string, unknown>;
-  }>;
+  messages.push(aiRes.rawAssistantMessage);
+  stepSessions.set(sessionId, { messages, updatedAt: Date.now() });
 
-  const functionCalls = steps
-    .filter(
-      (s): s is { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> } =>
-        s.type === 'function_call' && typeof s.id === 'string' && typeof s.name === 'string'
-    )
-    .map((call) => ({
-      id: call.id,
-      name: call.name,
-      arguments: call.arguments && typeof call.arguments === 'object' ? call.arguments : {},
-    }));
-
-  if (functionCalls.length === 0) {
+  if (aiRes.toolCalls.length === 0) {
+    stepSessions.delete(sessionId);
     return {
       done: true,
-      interactionId: interaction.id,
-      modelUsed,
-      text: interaction.output_text?.trim() || 'Done.',
-      sources,
+      interactionId: sessionId,
+      modelUsed: aiRes.modelUsed,
+      text: aiRes.content.trim() || 'Done.',
+      sources: [],
       functionCalls: [],
     };
   }
 
   return {
     done: false,
-    interactionId: interaction.id,
-    modelUsed,
-    sources,
-    functionCalls,
+    interactionId: sessionId,
+    modelUsed: aiRes.modelUsed,
+    sources: [],
+    functionCalls: aiRes.toolCalls,
   };
 }
 

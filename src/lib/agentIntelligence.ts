@@ -20,8 +20,9 @@ export interface MultiEditOp {
   replacement: string;
 }
 
-export const FAST_AGENT_MODEL = 'gemini-3.5-flash-lite';
-export const SMART_AGENT_MODEL = 'gemini-helium';
+export const FAST_AGENT_MODEL = '@cf/zai-org/glm-4.7-flash';
+export const SMART_AGENT_MODEL = '@cf/zai-org/glm-4.7-flash';
+export const FALLBACK_AGENT_MODEL = '@cf/ibm-granite/granite-4.0-h-micro';
 
 const ALLOWED_PLAN_STATUSES = new Set<AgentPlanStatus>([
   'pending',
@@ -462,12 +463,10 @@ export function assessCommandRisk(command: string): { dangerous: boolean; reason
   };
 }
 
-function resolveDeepModel(): string {
+function resolveEnvModel(key: string, fallback: string): string {
   const envOverride =
-    typeof process !== 'undefined' && process.env
-      ? process.env.HANDSMOBILE_DEEP_MODEL?.trim()
-      : undefined;
-  return envOverride || SMART_AGENT_MODEL;
+    typeof process !== 'undefined' && process.env ? process.env[key]?.trim() : undefined;
+  return envOverride && /^@(?:cf|hf)\//.test(envOverride) ? envOverride : fallback;
 }
 
 export function selectAgentModel(params: {
@@ -476,20 +475,15 @@ export function selectAgentModel(params: {
   stuckCount?: number;
   mode?: 'auto' | 'fast' | 'deep';
 }): string {
-  if (params.mode === 'fast') return FAST_AGENT_MODEL;
-  const deepModel = resolveDeepModel();
-  if (params.mode === 'deep') return deepModel;
+  const primary = resolveEnvModel('CLOUDFLARE_AI_MODEL', FAST_AGENT_MODEL);
+  const fallback = resolveEnvModel('CLOUDFLARE_AI_FALLBACK_MODEL', FALLBACK_AGENT_MODEL);
 
-  if ((params.stuckCount ?? 0) > 0 || (params.round ?? 0) >= 6) {
-    return deepModel;
+  if (params.mode === 'fast') return primary;
+  if (params.mode === 'deep') return primary;
+
+  // Automatically rotate to the secondary Cloudflare agentic model if the loop gets stuck
+  if ((params.stuckCount ?? 0) >= 2) {
+    return fallback;
   }
-
-  const msg = (params.message || '').toLowerCase();
-  const complexSignals =
-    msg.length > 260 ||
-    /\b(architect|refactor|debug|root cause|audit|migrate|security|full[- ]?stack|multi[- ]?file|optimize|fix all|end[- ]?to[- ]?end|test suite)\b/.test(
-      msg
-    );
-
-  return complexSignals ? deepModel : FAST_AGENT_MODEL;
+  return primary;
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  FALLBACK_AGENT_MODEL,
   FAST_AGENT_MODEL,
   LoopDetector,
   SMART_AGENT_MODEL,
@@ -110,14 +111,13 @@ test('assessCommandRisk blocks destructive commands and allows normal dev comman
   assert.equal(assessCommandRisk('node --check app.js').dangerous, false);
 });
 
-test('selectAgentModel routes simple turns to fast model and complex/stuck turns to gemini-helium', () => {
-  assert.equal(selectAgentModel({ message: 'change button color to blue' }), FAST_AGENT_MODEL);
-  assert.equal(
-    selectAgentModel({ message: 'refactor the entire state layer and audit security' }),
-    SMART_AGENT_MODEL
-  );
+test('selectAgentModel uses Cloudflare Workers AI primary and falls back to secondary Cloudflare model when stuck', () => {
+  assert.equal(FAST_AGENT_MODEL, '@cf/zai-org/glm-4.7-flash');
+  assert.equal(FALLBACK_AGENT_MODEL, '@cf/ibm-granite/granite-4.0-h-micro');
+  assert.equal(selectAgentModel({ message: 'build me a task tracker app' }), SMART_AGENT_MODEL);
+  assert.equal(selectAgentModel({ message: 'change button color to blue' }), SMART_AGENT_MODEL);
   assert.equal(selectAgentModel({ message: 'tiny fix', stuckCount: 1 }), SMART_AGENT_MODEL);
-  assert.equal(selectAgentModel({ message: 'tiny fix', round: 7 }), SMART_AGENT_MODEL);
+  assert.equal(selectAgentModel({ message: 'tiny fix', stuckCount: 2 }), FALLBACK_AGENT_MODEL);
 });
 
 test('extractFileOutline finds JS/TS and Python symbols with line numbers', () => {
