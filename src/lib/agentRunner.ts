@@ -9,10 +9,23 @@ import {
   writeWorkspaceFile,
 } from './workspaceSandbox.ts';
 import { fetchWebPage, searchFreeWeb, type SearchSourceFilter } from './freeWebSearch.ts';
-import type { AgentToolStep, WebSource } from '../types/agent.ts';
+import type { AgentPlanItem, AgentToolStep, WebSource } from '../types/agent.ts';
+import {
+  LoopDetector,
+  applyAtomicEdits,
+  formatMemoryForPrompt,
+  mergeProjectMemory,
+  normalizePlanSteps,
+  parseProjectMemory,
+  searchTextInFiles,
+  selectAgentModel,
+  sliceFileWithLineNumbers,
+  type MultiEditOp,
+  type ProjectMemory,
+} from './agentIntelligence.ts';
 
-const AGENT_MODEL = 'gemini-3.5-flash-lite';
-const MAX_TOOL_ROUNDS = 12;
+const MAX_TOOL_ROUNDS = 30;
+const MEMORY_FILE_PATH = '.handsmobile/memory.json';
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -25,27 +38,33 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-const SYSTEM_INSTRUCTION = `You are a skilled autonomous software engineering agent inside a live coding workspace.
+const SYSTEM_INSTRUCTION = `You are a highly capable autonomous software engineering agent inside a live coding workspace.
 Your workspace serves files directly into a live browser preview starting at index.html.
 
 Available tools:
+- update_plan: maintain a live step checklist (pending, in_progress, done, failed) for multi-step tasks so the user sees progress.
+- update_memory: save durable project facts (stack, buildCommand, testCommand, runCommand, conventions, notes) into .handsmobile/memory.json for future conversations.
 - list_files: inspect files inside the project workspace.
-- read_file: read existing file contents before editing.
+- search_text: fast text/regex search across all workspace files with file paths and line numbers.
+- read_file: read a full UTF-8 file.
+- read_file_range: read a line-numbered slice (start_line, end_line) of any file—prefer this for large files before editing.
 - write_file: create or overwrite a file (HTML, CSS, JS, JSON, SVG, Markdown).
-- edit_file: replace an exact snippet inside an existing file.
+- edit_file: replace one exact snippet inside an existing file.
+- apply_edits: atomically apply multiple { target, replacement } edits to one file (preferred over rewriting whole files).
 - delete_file: remove a file or folder from the workspace.
 - run_command: execute safe single commands inside the workspace (ls, cat, head, tail, wc, grep, find, mkdir, touch, rm, cp, mv, node, echo, pwd). Use "node --check app.js" to verify JavaScript syntax after editing. No shell chaining (&&, |, ;).
 - check_preview: verify index.html exists and check linked CSS/JS files exist in the workspace.
-- web_search: free, no-API-key search across DuckDuckGo Web, MDN Web Docs, StackOverflow, and GitHub repositories. Use source="docs" for HTML/CSS/JS specs, source="stackoverflow" for debugging Q&A, source="github" for open-source repos, source="web" for general web search, or source="all" (default: DuckDuckGo + MDN, with StackOverflow fallback).
-- read_webpage: fetch and read readable text from a public http/https documentation or article URL returned by web_search (or provided by the user).
+- web_search: free, no-API-key search across DuckDuckGo Web, MDN Web Docs, StackOverflow, and GitHub repositories.
+- read_webpage: fetch and read readable text from a public http/https documentation or article URL.
 
-Workflow rules:
-1. Always inspect the workspace with list_files (and read_file if modifying existing code) before making edits.
-2. Build clean, complete, responsive, self-contained web apps using standard HTML, CSS, and vanilla JavaScript (or CDN libraries only when essential, preferring clean local CSS/JS that works instantly offline in the sandboxed preview iframe).
-3. Remember: the preview iframe runs with sandbox="allow-scripts allow-forms allow-modals" (no allow-same-origin), so handle state in memory cleanly and avoid crashing if localStorage throws.
-4. After writing or editing JavaScript, run "node --check <file>" and call check_preview to verify there are no missing files or syntax errors.
-5. Use web_search and read_webpage whenever the user asks to search the web, verify current library docs/APIs, or debug unfamiliar errors—do not waste extra calls on simple standalone HTML/CSS/JS builds.
-6. Keep your final reply concise, friendly, and clear—summarize what you created, changed, deleted, searched, and checked.`;
+Autonomous workflow rules:
+1. For multi-step tasks, call update_plan first and keep step statuses updated as you work.
+2. Search with search_text and inspect with read_file_range before making edits; prefer apply_edits for targeted multi-change updates.
+3. Build clean, complete, responsive, self-contained web apps using standard HTML, CSS, and vanilla JavaScript (handle localStorage inside try/catch because sandboxed iframes may restrict it).
+4. After writing or editing JavaScript, verify syntax with "node --check <file>" and call check_preview before finishing.
+5. Save key project facts (stack, commands, conventions) with update_memory when you discover or establish them.
+6. If a tool fails repeatedly, pause and change strategy—inspect exact lines, check errors, or search docs.
+7. Keep your final reply concise, friendly, and clear—summarize what you built, verified, and any caveats.`;
 
 const AGENT_TOOLS = [
   {
@@ -160,6 +179,148 @@ const AGENT_TOOLS = [
       required: ['url'],
     },
   },
+  {
+    type: 'function' as const,
+    name: 'read_file_range',
+    description: 'Read a line-numbered slice of a file (up to 500 lines per call). Ideal for inspecting large files precisely.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative file path.' },
+        start_line: { type: 'number', description: '1-based start line (default 1).' },
+        end_line: { type: 'number', description: '1-based end line (default start_line + 249).' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'search_text',
+    description: 'Search across all workspace text files for a string or regular expression, returning file paths and line numbers.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Text or regex pattern to find.' },
+        is_regex: { type: 'boolean', description: 'Treat query as a regex.' },
+        case_sensitive: { type: 'boolean', description: 'Enable case-sensitive matching.' },
+        max_hits: { type: 'number', description: 'Maximum matches to return (default 50).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'apply_edits',
+    description: 'Atomically apply multiple exact { target, replacement } edits to one file. Fails cleanly without partial writes if any target is missing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative file path.' },
+        edits: {
+          type: 'array',
+          description: 'Ordered list of exact snippet replacements.',
+          items: {
+            type: 'object',
+            properties: {
+              target: { type: 'string' },
+              replacement: { type: 'string' },
+            },
+            required: ['target', 'replacement'],
+          },
+        },
+      },
+      required: ['path', 'edits'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'update_plan',
+    description: 'Update the live task checklist shown to the user while executing multi-step work.',
+    parameters: {
+      type: 'object',
+      properties: {
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'failed'] },
+            },
+            required: ['title', 'status'],
+          },
+        },
+      },
+      required: ['steps'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'update_memory',
+    description: 'Save persistent project memory (stack, build/test/run commands, conventions, notes) across conversations.',
+    parameters: {
+      type: 'object',
+      properties: {
+        stack: { type: 'string' },
+        buildCommand: { type: 'string' },
+        testCommand: { type: 'string' },
+        runCommand: { type: 'string' },
+        conventions: { type: 'array', items: { type: 'string' } },
+        notes: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+];
+
+const PHONE_LINUX_SERVICE_TOOLS = [
+  {
+    type: 'function' as const,
+    name: 'start_service',
+    description: 'Start a managed background process (such as a dev server) inside Phone Linux with log capture.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Short unique service name, e.g. dev-server.' },
+        command: { type: 'string', description: 'Command to run in the background.' },
+        cwd: { type: 'string', description: 'Optional relative working directory.' },
+      },
+      required: ['name', 'command'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'read_service_logs',
+    description: 'Read recent log lines from a managed background service.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        tail_lines: { type: 'number', description: 'Number of recent lines (default 80).' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'stop_service',
+    description: 'Stop a running managed background service cleanly.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'list_services',
+    description: 'List managed background services and their running status.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
 ];
 
 function checkPreviewIntegrity(workspaceDir: string): string {
@@ -230,9 +391,10 @@ function extractSources(interaction: { steps?: Array<Record<string, unknown>> })
 export interface AgentStreamCallbacks {
   onToolStart: (step: AgentToolStep) => void;
   onToolFinish: (step: AgentToolStep) => void;
+  onPlanUpdate?: (steps: AgentPlanItem[]) => void;
   onFilesChanged: () => void;
   onTerminalEntry: (entry: { command: string; stdout: string; stderr: string; exitCode: number }) => void;
-  onText: (text: string, sources: WebSource[]) => void;
+  onText: (text: string, sources: WebSource[], modelUsed?: string) => void;
 }
 
 export interface AgentHistoryMessage {
@@ -248,27 +410,54 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
+function readWorkspaceMemory(workspaceDir: string): ProjectMemory {
+  try {
+    return parseProjectMemory(readWorkspaceFile(workspaceDir, MEMORY_FILE_PATH));
+  } catch {
+    return parseProjectMemory('');
+  }
+}
+
 export async function runCodingAgent(
   projectId: string,
   userMessage: string,
   history: AgentHistoryMessage[],
   callbacks: AgentStreamCallbacks,
-  signal?: AbortSignal
-): Promise<{ text: string; sources: WebSource[]; filesChanged: boolean }> {
+  signal?: AbortSignal,
+  reasoningMode?: 'auto' | 'fast' | 'deep'
+): Promise<{ text: string; sources: WebSource[]; filesChanged: boolean; modelUsed: string }> {
   const ai = getAiClient();
   const workspaceDir = ensureWorkspaceDir(projectId);
 
   const fileSnapshot = listWorkspaceFiles(workspaceDir).map((f) => f.path);
+  const projectMemory = readWorkspaceMemory(workspaceDir);
+  const memoryBlock = formatMemoryForPrompt(projectMemory);
+  let agentsGuide = '';
+  try {
+    agentsGuide = readWorkspaceFile(workspaceDir, 'AGENTS.md').slice(0, 2000).trim();
+  } catch {
+    // Optional guide
+  }
   const recentHistory = history
-    .slice(-8)
-    .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.content.slice(0, 1200)}`)
+    .slice(-16)
+    .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.content.slice(0, 1400)}`)
     .join('\n\n');
 
   const contextualPrompt =
+    (memoryBlock ? `Persistent project memory:\n${memoryBlock}\n\n` : '') +
+    (agentsGuide ? `Project AGENTS.md:\n${agentsGuide}\n\n` : '') +
     (recentHistory ? `Recent conversation:\n${recentHistory}\n\n` : '') +
-    `Current workspace files: ${fileSnapshot.length > 0 ? fileSnapshot.join(', ') : '(empty)'}\n\n` +
+    `Current workspace files: ${fileSnapshot.length > 0 ? fileSnapshot.slice(0, 250).join(', ') : '(empty)'}\n\n` +
     `User instruction:\n${userMessage}`;
 
+  const loopDetector = new LoopDetector(3);
+  let stuckCount = 0;
+  let lastModelUsed = selectAgentModel({
+    message: userMessage,
+    round: 0,
+    stuckCount: 0,
+    mode: reasoningMode,
+  });
   let currentInput: unknown = contextualPrompt;
   let previousInteractionId: string | undefined;
   let filesChanged = false;
@@ -278,8 +467,15 @@ export async function runCodingAgent(
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
     throwIfAborted(signal);
+    const modelForRound = selectAgentModel({
+      message: userMessage,
+      round,
+      stuckCount,
+      mode: reasoningMode,
+    });
+    lastModelUsed = modelForRound;
     const interaction = await ai.interactions.create({
-      model: AGENT_MODEL,
+      model: modelForRound,
       input: currentInput as never,
       ...(previousInteractionId ? { previous_interaction_id: previousInteractionId } : {}),
       system_instruction: SYSTEM_INSTRUCTION,
@@ -310,8 +506,8 @@ export async function runCodingAgent(
 
     if (functionCalls.length === 0) {
       finalText = interaction.output_text?.trim() || 'Done.';
-      callbacks.onText(finalText, allSources);
-      return { text: finalText, sources: allSources, filesChanged };
+      callbacks.onText(finalText, allSources, lastModelUsed);
+      return { text: finalText, sources: allSources, filesChanged, modelUsed: lastModelUsed };
     }
 
     const resultSteps: Array<{ type: 'function_result'; call_id: string; name: string; result: string }> = [];
@@ -422,6 +618,69 @@ export async function runCodingAgent(
             resultStr = JSON.stringify(page);
             break;
           }
+          case 'read_file_range': {
+            const filePath = asString(args.path);
+            const raw = readWorkspaceFile(workspaceDir, filePath);
+            const sliced = sliceFileWithLineNumbers(
+              raw,
+              typeof args.start_line === 'number' ? args.start_line : 1,
+              typeof args.end_line === 'number' ? args.end_line : 250
+            );
+            resultStr = JSON.stringify({ path: filePath, ...sliced });
+            break;
+          }
+          case 'search_text': {
+            const query = asString(args.query);
+            const entries = listWorkspaceFiles(workspaceDir);
+            const loaded: Array<{ path: string; content: string }> = [];
+            for (const entry of entries.slice(0, 200)) {
+              if (entry.size > 256 * 1024) continue;
+              if (/\.(png|jpe?g|gif|webp|ico|bmp|woff2?|ttf|pdf|zip)$/i.test(entry.path)) continue;
+              try {
+                loaded.push({ path: entry.path, content: readWorkspaceFile(workspaceDir, entry.path) });
+              } catch {
+                // skip unreadable files
+              }
+            }
+            const found = searchTextInFiles(loaded, query, {
+              isRegex: Boolean(args.is_regex),
+              caseSensitive: Boolean(args.case_sensitive),
+              maxHits: typeof args.max_hits === 'number' ? args.max_hits : 50,
+            });
+            resultStr = JSON.stringify(found);
+            break;
+          }
+          case 'apply_edits': {
+            const filePath = asString(args.path);
+            const rawEdits = Array.isArray(args.edits) ? (args.edits as MultiEditOp[]) : [];
+            const current = readWorkspaceFile(workspaceDir, filePath);
+            const applied = applyAtomicEdits(current, rawEdits);
+            if (!applied.ok) {
+              isError = true;
+              resultStr = JSON.stringify(applied);
+              break;
+            }
+            writeWorkspaceFile(workspaceDir, filePath, applied.content);
+            filesChanged = true;
+            callbacks.onFilesChanged();
+            resultStr = JSON.stringify({ ok: true, path: filePath, appliedCount: applied.appliedCount });
+            break;
+          }
+          case 'update_plan': {
+            const planSteps = normalizePlanSteps(args.steps);
+            callbacks.onPlanUpdate?.(planSteps);
+            resultStr = JSON.stringify({ ok: true, steps: planSteps });
+            break;
+          }
+          case 'update_memory': {
+            const existing = readWorkspaceMemory(workspaceDir);
+            const merged = mergeProjectMemory(existing, args as Partial<ProjectMemory>);
+            writeWorkspaceFile(workspaceDir, MEMORY_FILE_PATH, JSON.stringify(merged, null, 2));
+            filesChanged = true;
+            callbacks.onFilesChanged();
+            resultStr = JSON.stringify({ ok: true, memory: merged });
+            break;
+          }
           default: {
             isError = true;
             resultStr = JSON.stringify({ error: `Unknown tool: ${call.name}` });
@@ -431,6 +690,12 @@ export async function runCodingAgent(
         isError = true;
         const message = err instanceof Error ? err.message : 'Tool execution error.';
         resultStr = JSON.stringify({ error: message });
+      }
+
+      const loopCheck = loopDetector.record(call.name, args, isError, resultStr);
+      if (loopCheck.stuck && loopCheck.hint) {
+        stuckCount += 1;
+        resultStr = `${resultStr}\n[LOOP_RECOVERY_HINT]: ${loopCheck.hint}`;
       }
 
       const durationMs = Date.now() - startedAt;
@@ -452,34 +717,43 @@ export async function runCodingAgent(
     currentInput = resultSteps;
   }
 
-  finalText = 'Completed maximum tool steps for this turn. Check the preview and let me know if you want any further tweaks.';
-  callbacks.onText(finalText, allSources);
-  return { text: finalText, sources: allSources, filesChanged };
+  finalText = 'Completed maximum tool steps (30) for this turn. Check the preview and let me know if you want to continue.';
+  callbacks.onText(finalText, allSources, lastModelUsed);
+  return { text: finalText, sources: allSources, filesChanged, modelUsed: lastModelUsed };
 }
 
-const PROOT_SYSTEM_INSTRUCTION = `You are a skilled autonomous software engineering agent connected directly to a real Linux shell and workspace on the user's Android phone.
+const PROOT_SYSTEM_INSTRUCTION = `You are a highly capable autonomous software engineering agent connected directly to a real Linux shell and workspace on the user's Android phone.
 
 Available tools (executed directly on the user's phone):
+- update_plan: maintain a live step checklist shown to the user during multi-step tasks.
+- update_memory: save persistent project facts (stack, build/test/run commands, conventions, notes) into .handsmobile/memory.json.
 - list_files: inspect files inside the phone Linux workspace.
-- read_file: read existing file contents before editing.
-- write_file: create or overwrite a file.
-- edit_file: replace an exact snippet inside an existing file.
+- search_text: fast text/regex search across workspace files (returns paths + line numbers).
+- read_file / read_file_range: inspect files (prefer read_file_range for large files).
+- write_file / edit_file / apply_edits: create or atomically edit files (prefer apply_edits for targeted multi-edits).
 - delete_file: remove a file or folder.
 - run_command: execute REAL Linux bash commands directly on the phone (git, npm, node, python3, pip, curl, ls, cat, grep, pkg, etc.).
-- check_preview: verify index.html exists in the workspace.
-- web_search: free, no-API-key search across DuckDuckGo, MDN, StackOverflow, and GitHub.
-- read_webpage: fetch and read readable text from a public http/https URL.
+- start_service / read_service_logs / stop_service / list_services: run and inspect managed background processes (like dev servers) directly on the phone.
+- check_preview: verify index.html or dist/index.html exists for offline loopback live preview.
+- web_search & read_webpage: free web search across DuckDuckGo, MDN, StackOverflow, and GitHub.
 
-Workflow rules:
-1. Always inspect existing files with list_files / read_file before modifying them.
-2. You have full git, node, npm, python3, and bash access right on the user's phone, so run tests/builds/git commands directly when helpful.
-3. Keep your final reply concise, friendly, and clear.`;
+Autonomous workflow rules:
+1. Call update_plan first on multi-step tasks and update statuses as you finish each step.
+2. Search with search_text and read with read_file_range before modifying code; prefer apply_edits for surgical multi-snippet changes.
+3. Verify your work with real tests, builds, or background service + curl checks before replying "done".
+4. Save key project conventions and commands with update_memory.
+5. Never run destructive system commands (rm -rf /, force-pushing, purging core packages) without clear user intent.
+6. Keep your final reply concise, friendly, and clear.`;
 
 export interface AgentStepRequest {
   engine?: string;
   message?: string;
   history?: AgentHistoryMessage[];
   files?: string[];
+  memory?: string;
+  round?: number;
+  stuckCount?: number;
+  reasoningMode?: 'auto' | 'fast' | 'deep';
   previousInteractionId?: string;
   toolResults?: Array<{ call_id: string; name: string; result: string }>;
 }
@@ -487,6 +761,7 @@ export interface AgentStepRequest {
 export async function runAgentStep(req: AgentStepRequest): Promise<{
   done: boolean;
   interactionId?: string;
+  modelUsed: string;
   text?: string;
   sources: WebSource[];
   functionCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
@@ -502,27 +777,36 @@ export async function runAgentStep(req: AgentStepRequest): Promise<{
       result: typeof tr.result === 'string' ? tr.result.slice(0, 32000) : JSON.stringify(tr.result),
     }));
   } else {
-    const fileList = Array.isArray(req.files) ? req.files.slice(0, 200) : [];
+    const fileList = Array.isArray(req.files) ? req.files.slice(0, 250) : [];
+    const memoryText = typeof req.memory === 'string' ? req.memory.slice(0, 2500).trim() : '';
     const recentHistory = (Array.isArray(req.history) ? req.history : [])
-      .slice(-8)
-      .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${String(m.content || '').slice(0, 1200)}`)
+      .slice(-16)
+      .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${String(m.content || '').slice(0, 1400)}`)
       .join('\n\n');
     const userMessage = String(req.message || '').trim();
     if (!userMessage) {
       throw new Error('Message is required for a new agent turn.');
     }
     input =
+      (memoryText ? `Persistent project memory:\n${memoryText}\n\n` : '') +
       (recentHistory ? `Recent conversation:\n${recentHistory}\n\n` : '') +
       `Current workspace files (${req.engine || 'Phone Linux'}): ${fileList.length > 0 ? fileList.join(', ') : '(empty)'}\n\n` +
       `User instruction:\n${userMessage}`;
   }
 
+  const modelUsed = selectAgentModel({
+    message: req.message,
+    round: req.round,
+    stuckCount: req.stuckCount,
+    mode: req.reasoningMode,
+  });
+
   const interaction = await ai.interactions.create({
-    model: AGENT_MODEL,
+    model: modelUsed,
     input: input as never,
     ...(req.previousInteractionId ? { previous_interaction_id: req.previousInteractionId } : {}),
     system_instruction: PROOT_SYSTEM_INSTRUCTION,
-    tools: AGENT_TOOLS,
+    tools: [...AGENT_TOOLS, ...PHONE_LINUX_SERVICE_TOOLS],
   });
 
   const sources = extractSources(interaction as unknown as { steps?: Array<Record<string, unknown>> });
@@ -548,6 +832,7 @@ export async function runAgentStep(req: AgentStepRequest): Promise<{
     return {
       done: true,
       interactionId: interaction.id,
+      modelUsed,
       text: interaction.output_text?.trim() || 'Done.',
       sources,
       functionCalls: [],
@@ -557,6 +842,7 @@ export async function runAgentStep(req: AgentStepRequest): Promise<{
   return {
     done: false,
     interactionId: interaction.id,
+    modelUsed,
     sources,
     functionCalls,
   };

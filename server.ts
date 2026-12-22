@@ -40,6 +40,7 @@ import {
   validatePublicOpenHandsUrl,
   type OpenHandsApiMode,
 } from './src/lib/openhandsProxy.ts';
+import { SlidingWindowRateLimiter } from './src/lib/workspaceHelpers.ts';
 
 dotenv.config();
 
@@ -149,6 +150,28 @@ async function createServer() {
   };
   app.use('/api', applyApkCors);
   app.use('/preview', applyApkCors);
+
+  // Protect public-facing AI and web-fetch proxy routes with per-IP sliding-window rate limiting
+  app.set('trust proxy', 1);
+  const agentRateLimiter = new SlidingWindowRateLimiter(60, 60 * 1000);
+  const webRateLimiter = new SlidingWindowRateLimiter(30, 60 * 1000);
+  const createRateLimitMiddleware =
+    (limiter: SlidingWindowRateLimiter, label: string): express.RequestHandler =>
+    (req, res, next) => {
+      const key = `${label}:${req.ip || req.socket.remoteAddress || 'unknown'}`;
+      const decision = limiter.check(key);
+      if (!decision.allowed) {
+        res.setHeader('Retry-After', String(decision.retryAfterSec));
+        res.status(429).json({
+          error: `Too many ${label} requests. Please wait ${decision.retryAfterSec}s and try again.`,
+        });
+        return;
+      }
+      next();
+    };
+  app.use('/api/agent', createRateLimitMiddleware(agentRateLimiter, 'agent'));
+  app.use('/api/search', createRateLimitMiddleware(webRateLimiter, 'search'));
+  app.use('/api/read-url', createRateLimitMiddleware(webRateLimiter, 'read-url'));
 
   // Read current build version from package.json
   const pkgPath = path.resolve(__dirname, 'package.json');
@@ -347,8 +370,15 @@ async function createServer() {
       const result = await runAgentStep({
         engine: typeof req.body?.engine === 'string' ? req.body.engine.slice(0, 40) : undefined,
         message: typeof req.body?.message === 'string' ? req.body.message.slice(0, 12000) : undefined,
-        history: Array.isArray(req.body?.history) ? req.body.history.slice(-8) : undefined,
-        files: Array.isArray(req.body?.files) ? req.body.files.slice(0, 200) : undefined,
+        history: Array.isArray(req.body?.history) ? req.body.history.slice(-16) : undefined,
+        files: Array.isArray(req.body?.files) ? req.body.files.slice(0, 250) : undefined,
+        memory: typeof req.body?.memory === 'string' ? req.body.memory.slice(0, 2500) : undefined,
+        round: typeof req.body?.round === 'number' ? req.body.round : undefined,
+        stuckCount: typeof req.body?.stuckCount === 'number' ? req.body.stuckCount : undefined,
+        reasoningMode:
+          req.body?.reasoningMode === 'fast' || req.body?.reasoningMode === 'deep'
+            ? req.body.reasoningMode
+            : 'auto',
         previousInteractionId:
           typeof req.body?.previousInteractionId === 'string'
             ? req.body.previousInteractionId
@@ -657,7 +687,11 @@ async function createServer() {
           ((m as AgentHistoryMessage).role === 'user' || (m as AgentHistoryMessage).role === 'assistant') &&
           typeof (m as AgentHistoryMessage).content === 'string'
       )
-      .slice(-10);
+      .slice(-16);
+    const reasoningMode: 'auto' | 'fast' | 'deep' =
+      req.body?.reasoningMode === 'fast' || req.body?.reasoningMode === 'deep'
+        ? req.body.reasoningMode
+        : 'auto';
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -712,15 +746,17 @@ async function createServer() {
         {
           onToolStart: (step) => sendEvent('tool_start', step),
           onToolFinish: (step) => sendEvent('tool_finish', step),
+          onPlanUpdate: (steps) => sendEvent('plan_update', { steps }),
           onFilesChanged: () => {
             filesChangedDuringRun = true;
             touchProject(projectId);
             sendEvent('files_changed', { projectId });
           },
           onTerminalEntry: (entry) => sendEvent('terminal_entry', entry),
-          onText: (text, sources) => sendEvent('assistant_message', { text, sources }),
+          onText: (text, sources, modelUsed) => sendEvent('assistant_message', { text, sources, modelUsed }),
         },
-        controller.signal
+        controller.signal,
+        reasoningMode
       );
 
       if (result.filesChanged) {

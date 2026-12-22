@@ -12,6 +12,7 @@ import {
   Save,
   Search,
   Smartphone,
+  Square,
   Terminal as TerminalIcon,
   Trash2,
   Wrench,
@@ -65,6 +66,7 @@ function isRasterImageFile(filePath: string | null): boolean {
 interface WorkspacePaneProps {
   projectId: string;
   backendUrl?: string;
+  previewUrlOverride?: string | null;
   activeTab: WorkspaceTab;
   onTabChange: (tab: WorkspaceTab) => void;
   previewVersion: number;
@@ -81,13 +83,16 @@ interface WorkspacePaneProps {
   savingFile: boolean;
   savedNotice: boolean;
   terminalEntries: TerminalEntry[];
+  streamingTerminal?: { command: string; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> } | null;
   onRunCommand: (cmd: string) => Promise<void>;
+  onCancelCommand?: () => void;
   runningCommand: boolean;
 }
 
 export function WorkspacePane({
   projectId,
   backendUrl,
+  previewUrlOverride,
   activeTab,
   onTabChange,
   previewVersion,
@@ -104,7 +109,9 @@ export function WorkspacePane({
   savingFile,
   savedNotice,
   terminalEntries,
+  streamingTerminal,
   onRunCommand,
+  onCancelCommand,
   runningCommand,
 }: WorkspacePaneProps) {
   const [deviceMode, setDeviceMode] = useState<'desktop' | 'mobile'>('desktop');
@@ -126,7 +133,7 @@ export function WorkspacePane({
       const container = document.getElementById('terminal-scroll-end');
       container?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [terminalEntries, activeTab]);
+  }, [terminalEntries, streamingTerminal, activeTab]);
 
   async function handleCommandSubmit(e: FormEvent) {
     e.preventDefault();
@@ -194,9 +201,11 @@ export function WorkspacePane({
     }
   }
 
-  const previewUrl = projectId
-    ? resolveApiUrl(`/preview/${encodeURIComponent(projectId)}/?v=${previewVersion}`, backendUrl)
-    : '';
+  const previewUrl = previewUrlOverride
+    ? `${previewUrlOverride.replace(/\/+$/, '')}/?v=${previewVersion}`
+    : projectId
+      ? resolveApiUrl(`/preview/${encodeURIComponent(projectId)}/?v=${previewVersion}`, backendUrl)
+      : '';
 
   return (
     <section className="flex flex-col h-full bg-[#F6F7F9] min-w-0">
@@ -438,7 +447,7 @@ export function WorkspacePane({
         {activeTab === 'terminal' && (
           <div className="flex-1 min-h-0 flex flex-col bg-[#0F172A] text-[#E2E8F0]">
             <div className="flex-1 overflow-y-auto p-4 space-y-4 font-mono text-xs">
-              {terminalEntries.length === 0 ? (
+              {terminalEntries.length === 0 && !streamingTerminal ? (
                 <p className="text-[#94A3B8]">
                   Commands run by the agent or by you appear here. Try{' '}
                   <span className="text-white">ls</span>,{' '}
@@ -446,29 +455,50 @@ export function WorkspacePane({
                   <span className="text-white">cat index.html</span>.
                 </p>
               ) : (
-                terminalEntries.map((entry) => (
-                  <div key={entry.id} className="space-y-1">
-                    <div className="flex items-center gap-2 text-[#93C5FD]">
-                      <span>{entry.source === 'agent' ? 'agent $' : '$'}</span>
-                      <span className="text-white break-all">{entry.command}</span>
+                <>
+                  {terminalEntries.map((entry) => (
+                    <div key={entry.id} className="space-y-1">
+                      <div className="flex items-center gap-2 text-[#93C5FD]">
+                        <span>{entry.source === 'agent' ? 'agent $' : '$'}</span>
+                        <span className="text-white break-all">{entry.command}</span>
+                      </div>
+                      {entry.stdout && (
+                        <pre className="whitespace-pre-wrap break-words text-[#E2E8F0] pl-4">
+                          {entry.stdout}
+                        </pre>
+                      )}
+                      {entry.stderr && (
+                        <pre className="whitespace-pre-wrap break-words text-[#FCA5A5] pl-4">
+                          {entry.stderr}
+                        </pre>
+                      )}
+                      {entry.exitCode !== 0 && (
+                        <p className="text-[11px] text-[#FCA5A5] pl-4 tabular-nums">
+                          Exit code {entry.exitCode}
+                        </p>
+                      )}
                     </div>
-                    {entry.stdout && (
-                      <pre className="whitespace-pre-wrap break-words text-[#E2E8F0] pl-4">
-                        {entry.stdout}
-                      </pre>
-                    )}
-                    {entry.stderr && (
-                      <pre className="whitespace-pre-wrap break-words text-[#FCA5A5] pl-4">
-                        {entry.stderr}
-                      </pre>
-                    )}
-                    {entry.exitCode !== 0 && (
-                      <p className="text-[11px] text-[#FCA5A5] pl-4 tabular-nums">
-                        Exit code {entry.exitCode}
-                      </p>
-                    )}
-                  </div>
-                ))
+                  ))}
+                  {streamingTerminal && (
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-[#93C5FD]">
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
+                        <span>$</span>
+                        <span className="text-white break-all">{streamingTerminal.command}</span>
+                      </div>
+                      {streamingTerminal.lines.map((line, i) => (
+                        <pre
+                          key={i}
+                          className={`whitespace-pre-wrap break-words pl-4 ${
+                            line.stream === 'stderr' ? 'text-[#FCA5A5]' : 'text-[#CBD5E1]'
+                          }`}
+                        >
+                          {line.text}
+                        </pre>
+                      ))}
+                    </div>
+                  )}
+                </>
               )}
               <div id="terminal-scroll-end" />
             </div>
@@ -490,13 +520,24 @@ export function WorkspacePane({
                 placeholder="ls, cat index.html, node --check app.js, rm old.txt"
                 className="flex-1 h-9 px-2.5 text-xs font-mono bg-[#1E293B] border border-[#334155] rounded-md text-white placeholder:text-[#64748B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]"
               />
-              <button
-                type="submit"
-                disabled={runningCommand || !cmdInput.trim()}
-                className="h-9 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-50 whitespace-nowrap"
-              >
-                {runningCommand ? 'Running...' : 'Run'}
-              </button>
+              {runningCommand && onCancelCommand ? (
+                <button
+                  type="button"
+                  onClick={onCancelCommand}
+                  className="inline-flex items-center gap-1 h-9 px-3 text-xs font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={runningCommand || !cmdInput.trim()}
+                  className="h-9 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  {runningCommand ? 'Running...' : 'Run'}
+                </button>
+              )}
             </form>
           </div>
         )}

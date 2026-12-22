@@ -42,6 +42,7 @@ import {
 } from '../lib/localShellClient';
 import { buildSingleFileProotInstaller } from '../lib/prootBridgeKit';
 import { ProotConnection, probeProotBridge } from '../lib/prootClient';
+import { classifyToolchainStatus } from '../lib/workspaceHelpers';
 
 export type SettingsTab = 'updates' | 'linux' | 'apk';
 
@@ -1019,6 +1020,21 @@ export function SettingsModal({
                         );
                       })}
                     </div>
+
+                    {localShellStatus.installed &&
+                      (() => {
+                        const assessment = classifyToolchainStatus(localShellStatus.tools);
+                        if (!assessment.repairHint) return null;
+                        return (
+                          <div
+                            role="status"
+                            className="flex items-start gap-2 p-2.5 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] text-[11px] text-[#92400E]"
+                          >
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#D97706]" aria-hidden="true" />
+                            <span>{assessment.repairHint}</span>
+                          </div>
+                        );
+                      })()}
 
                     <div className="flex flex-wrap items-center gap-2">
                       <button

@@ -3,7 +3,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Circle,
   ExternalLink,
+  ListChecks,
   Loader2,
   Send,
   Square,
@@ -11,13 +13,18 @@ import {
   Undo2,
 } from 'lucide-react';
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { AgentToolStep, ChatMessage } from '../types/agent';
+import { AgentPlanItem, AgentToolStep, ChatMessage } from '../types/agent';
 import { AgentMarkdown } from './AgentMarkdown';
+
+export type ReasoningMode = 'auto' | 'fast' | 'deep';
 
 interface AgentChatPaneProps {
   messages: ChatMessage[];
   running: boolean;
   liveSteps: AgentToolStep[];
+  livePlan?: AgentPlanItem[];
+  reasoningMode?: ReasoningMode;
+  onReasoningModeChange?: (mode: ReasoningMode) => void;
   onSend: (prompt: string) => void;
   onStop: () => void;
   onClearChat: () => void;
@@ -33,10 +40,17 @@ const STARTER_PROMPTS = [
   'Build a Pomodoro focus timer with session history',
 ];
 
+const REASONING_OPTIONS: Array<{ value: ReasoningMode; label: string }> = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'fast', label: 'Fast' },
+  { value: 'deep', label: 'Deep' },
+];
+
 function summarizeToolArgs(step: AgentToolStep): string {
   const args = step.args || {};
   if (typeof args.path === 'string') return args.path;
   if (typeof args.command === 'string') return args.command;
+  if (typeof args.name === 'string') return args.name;
   if (typeof args.query === 'string') return args.query;
   if (typeof args.url === 'string') return args.url;
   return '';
@@ -44,6 +58,68 @@ function summarizeToolArgs(step: AgentToolStep): string {
 
 function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
+}
+
+function PlanChecklistCard({
+  steps,
+  defaultExpanded,
+}: {
+  steps: AgentPlanItem[];
+  defaultExpanded: boolean;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const doneCount = steps.filter((s) => s.status === 'done').length;
+
+  return (
+    <div className="border border-[#DBEAFE] rounded-lg bg-[#F8FAFF] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs hover:bg-[#EFF6FF] transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <ListChecks className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" aria-hidden="true" />
+          <span className="font-medium text-[#0F172A]">Plan</span>
+          <span className="font-mono text-[10px] tabular-nums text-[#475569]">
+            {doneCount}/{steps.length}
+          </span>
+        </div>
+        {expanded ? (
+          <ChevronDown className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
+        )}
+      </button>
+
+      {expanded && (
+        <ul className="border-t border-[#DBEAFE] bg-white px-3 py-2 space-y-1.5">
+          {steps.map((item, idx) => (
+            <li key={`${idx}-${item.title}`} className="flex items-start gap-2 text-xs leading-snug">
+              {item.status === 'done' ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#15803D] shrink-0 mt-0.5" aria-hidden="true" />
+              ) : item.status === 'in_progress' ? (
+                <Loader2 className="w-3.5 h-3.5 text-[#1D4ED8] animate-spin shrink-0 mt-0.5" aria-hidden="true" />
+              ) : (
+                <Circle className="w-3.5 h-3.5 text-[#94A3B8] shrink-0 mt-0.5" aria-hidden="true" />
+              )}
+              <span
+                className={
+                  item.status === 'done'
+                    ? 'text-[#64748B] line-through'
+                    : item.status === 'in_progress'
+                      ? 'text-[#0F172A] font-medium'
+                      : 'text-[#334155]'
+                }
+              >
+                {item.title}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 function ToolStepCard({ step }: { step: AgentToolStep }) {
@@ -109,6 +185,9 @@ export function AgentChatPane({
   messages,
   running,
   liveSteps,
+  livePlan = [],
+  reasoningMode = 'auto',
+  onReasoningModeChange,
   onSend,
   onStop,
   onClearChat,
@@ -121,7 +200,7 @@ export function AgentChatPane({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, liveSteps, running]);
+  }, [messages, liveSteps, livePlan, running]);
 
   function submit() {
     const trimmed = input.trim();
@@ -146,18 +225,47 @@ export function AgentChatPane({
     <section className="flex flex-col h-full bg-white md:border-r border-[#E2E6EC] min-w-0">
       <div className="h-11 px-4 border-b border-[#E2E6EC] flex items-center justify-between gap-2 shrink-0">
         <span className="text-xs font-semibold text-[#0F172A]">Agent</span>
-        {messages.length > 0 && (
-          <button
-            type="button"
-            onClick={onClearChat}
-            disabled={running}
-            aria-label="Clear conversation"
-            className="inline-flex items-center gap-1 text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer disabled:opacity-50"
-          >
-            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Clear</span>
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {onReasoningModeChange && (
+            <div
+              role="group"
+              aria-label="Reasoning mode"
+              className="inline-flex items-center border border-[#E2E6EC] rounded-md bg-[#F6F7F9] p-0.5"
+            >
+              {REASONING_OPTIONS.map((opt) => {
+                const active = reasoningMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={running}
+                    onClick={() => onReasoningModeChange(opt.value)}
+                    aria-pressed={active}
+                    className={`px-2 py-0.5 text-[10px] font-medium rounded transition-colors cursor-pointer disabled:opacity-50 ${
+                      active
+                        ? 'bg-white text-[#0F172A] shadow-xs'
+                        : 'text-[#64748B] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={onClearChat}
+              disabled={running}
+              aria-label="Clear conversation"
+              className="inline-flex items-center gap-1 text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Clear</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
@@ -168,7 +276,7 @@ export function AgentChatPane({
                 What should I build?
               </h1>
               <p className="mt-1 text-xs leading-relaxed text-[#475569]">
-                I can read, write, edit, and delete files, run safe commands, search DuckDuckGo, MDN, StackOverflow &amp; GitHub (no API key needed), read webpages, and check your live preview.
+                I can search across your codebase, read line ranges, apply multi-file edits, track plans and project memory, run safe commands, manage background dev servers in Phone Linux, search the web, and check your live preview.
               </p>
             </div>
 
@@ -197,6 +305,10 @@ export function AgentChatPane({
                 {msg.timestamp}
               </span>
             </div>
+
+            {msg.plan && msg.plan.length > 0 && (
+              <PlanChecklistCard steps={msg.plan} defaultExpanded={false} />
+            )}
 
             {msg.toolSteps && msg.toolSteps.length > 0 && (
               <div className="space-y-1.5">
@@ -271,6 +383,9 @@ export function AgentChatPane({
               <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
               <span>Working on your workspace...</span>
             </div>
+            {livePlan.length > 0 && (
+              <PlanChecklistCard steps={livePlan} defaultExpanded={true} />
+            )}
             {liveSteps.length > 0 && (
               <div className="space-y-1.5">
                 {liveSteps.map((step) => (

@@ -25,12 +25,23 @@ import {
 import {
   type LocalShellStatus,
   getLocalShellStatus,
+  localShellCancelExec,
+  localShellCaptureSnapshot,
+  localShellCreateProject,
   localShellDeleteFile,
+  localShellDeleteProject,
   localShellExec,
   localShellListFiles,
+  localShellListProjects,
+  localShellListSnapshots,
   localShellReadFile,
+  localShellRenameProject,
+  localShellRestoreSnapshot,
+  localShellStartPreviewServer,
+  localShellWriteBinaryFile,
   localShellWriteFile,
   runLocalShellAgentTurn,
+  subscribeLocalShellExecOutput,
 } from './lib/localShellClient';
 import {
   ProotConnection,
@@ -46,6 +57,7 @@ import type {
   NormalizedOpenHandsEvent,
 } from './lib/openhandsProxy';
 import {
+  AgentPlanItem,
   AgentToolStep,
   ChatMessage,
   MobilePane,
@@ -212,11 +224,20 @@ export default function App() {
   );
   const [agentRunning, setAgentRunning] = useState(false);
   const [liveSteps, setLiveSteps] = useState<AgentToolStep[]>([]);
+  const [livePlan, setLivePlan] = useState<AgentPlanItem[]>([]);
+  const [reasoningMode, setReasoningMode] = useState<'auto' | 'fast' | 'deep'>('auto');
   const [runningCommand, setRunningCommand] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
 
   const [previewErrors, setPreviewErrors] = useState<PreviewErrorEvent[]>([]);
+  const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null);
+  const [streamingTerminal, setStreamingTerminal] = useState<{
+    runId: string;
+    command: string;
+    lines: Array<{ stream: 'stdout' | 'stderr'; text: string }>;
+  } | null>(null);
+  const activeExecRunIdRef = useRef<string | null>(null);
   const [snapshotIdsByProject, setSnapshotIdsByProject] = useState<Record<string, string[]>>({});
   const [undoingSnapshotId, setUndoingSnapshotId] = useState<string | null>(null);
   const agentAbortRef = useRef<AbortController | null>(null);
@@ -239,7 +260,7 @@ export default function App() {
     async (projectId: string) => {
       if (localShellActive) {
         try {
-          const list = await localShellListFiles();
+          const list = await localShellListFiles(projectId || undefined);
           setFiles(list);
         } catch {
           showToast('Unable to list files from Phone Linux workspace.');
@@ -283,7 +304,13 @@ export default function App() {
     async (projectId: string, filePath: string) => {
       if (localShellActive) {
         try {
-          const data = await localShellReadFile(filePath);
+          if (isRasterImageFile(filePath)) {
+            setSelectedPath(filePath);
+            setEditorContent('');
+            setSavedContent('');
+            return;
+          }
+          const data = await localShellReadFile(filePath, projectId || undefined);
           setSelectedPath(data.path);
           setEditorContent(data.content);
           setSavedContent(data.content);
@@ -348,6 +375,11 @@ export default function App() {
   const loadSnapshots = useCallback(
     async (projectId: string) => {
       if (!projectId || openHands) return;
+      if (localShellActive) {
+        const ids = await localShellListSnapshots(projectId);
+        setSnapshotIdsByProject((prev) => ({ ...prev, [projectId]: ids }));
+        return;
+      }
       const res = await fetch(
         resolveApiUrl(`/api/projects/${encodeURIComponent(projectId)}/snapshots`, appSettings.backendUrl)
       );
@@ -358,7 +390,7 @@ export default function App() {
         [projectId]: (data.snapshots ?? []).map((s) => s.id),
       }));
     },
-    [openHands, appSettings.backendUrl]
+    [localShellActive, openHands, appSettings.backendUrl]
   );
 
   const loadOpenHandsEvents = useCallback(
@@ -432,16 +464,67 @@ export default function App() {
   useEffect(() => {
     void loadProjects(null);
     void getInstalledAppIdentity().then(setInstalledIdentity);
-    void getLocalShellStatus().then((status) => {
+    void getLocalShellStatus().then(async (status) => {
       setLocalShellStatus(status);
       if (status.isNative && status.ready) {
         setLocalShellActive(true);
-        setWorkspaceTab('terminal');
-        void localShellListFiles().then(setFiles).catch(() => {});
+        setWorkspaceTab('preview');
+        try {
+          const list = await localShellListProjects();
+          if (list.length > 0) {
+            setProjects(list);
+            setActiveProjectId(list[0].id);
+            const server = await localShellStartPreviewServer(list[0].id);
+            if (server?.url) setLocalPreviewUrl(server.url);
+            const filesList = await localShellListFiles(list[0].id);
+            setFiles(filesList);
+          } else {
+            const filesList = await localShellListFiles();
+            setFiles(filesList);
+          }
+        } catch {
+          void localShellListFiles().then(setFiles).catch(() => {});
+        }
       }
     });
     // Initial boot load
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!localShellActive) {
+      setLocalPreviewUrl(null);
+      return;
+    }
+    let cancelled = false;
+    void localShellStartPreviewServer(activeProjectId || undefined)
+      .then((info) => {
+        if (!cancelled && info?.url) {
+          setLocalPreviewUrl(info.url);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [localShellActive, activeProjectId]);
+
+  useEffect(() => {
+    let cleanup: (() => Promise<void> | void) | undefined;
+    void subscribeLocalShellExecOutput((evt) => {
+      setStreamingTerminal((prev) => {
+        if (!prev || prev.runId !== evt.runId) return prev;
+        return {
+          ...prev,
+          lines: [...prev.lines.slice(-200), { stream: evt.stream, text: evt.chunk }],
+        };
+      });
+    }).then((unsub) => {
+      cleanup = unsub;
+    });
+    return () => {
+      if (cleanup) void cleanup();
+    };
   }, []);
 
   useEffect(() => {
@@ -622,10 +705,11 @@ export default function App() {
 
   async function handleCreateFile(filePath: string) {
     if (localShellActive) {
-      const written = await localShellWriteFile(filePath, '');
+      const written = await localShellWriteFile(filePath, '', activeProjectId || undefined);
       await loadFiles(activeProjectId);
       await loadFileContent(activeProjectId, written.path);
       setWorkspaceTab('code');
+      setPreviewVersion((v) => v + 1);
       return;
     }
     if (prootConnection) {
@@ -662,11 +746,12 @@ export default function App() {
     if (localShellActive && selectedPath) {
       setSavingFile(true);
       try {
-        await localShellWriteFile(selectedPath, editorContent);
+        await localShellWriteFile(selectedPath, editorContent, activeProjectId || undefined);
         setSavedContent(editorContent);
         setSavedNotice(true);
         setTimeout(() => setSavedNotice(false), 1800);
         await loadFiles(activeProjectId);
+        setPreviewVersion((v) => v + 1);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to save file.');
       } finally {
@@ -722,13 +807,14 @@ export default function App() {
   async function handleDeleteFile(filePath: string) {
     if (localShellActive) {
       try {
-        await localShellDeleteFile(filePath);
+        await localShellDeleteFile(filePath, activeProjectId || undefined);
         if (selectedPath === filePath) {
           setSelectedPath(null);
           setEditorContent('');
           setSavedContent('');
         }
         await loadFiles(activeProjectId);
+        setPreviewVersion((v) => v + 1);
         showToast(`Deleted ${filePath}`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to delete file.');
@@ -808,6 +894,16 @@ export default function App() {
         });
       }
 
+      if (localShellActive) {
+        for (const item of payload) {
+          await localShellWriteBinaryFile(item.path, item.contentBase64, activeProjectId || undefined);
+        }
+        await loadFiles(activeProjectId);
+        setPreviewVersion((v) => v + 1);
+        showToast(`Uploaded ${payload.length} file${payload.length === 1 ? '' : 's'} to Phone Linux`);
+        return;
+      }
+
       const res = await fetch(
         resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}/upload`, appSettings.backendUrl),
         {
@@ -831,12 +927,26 @@ export default function App() {
     }
   }
 
+  async function handleCancelCommand() {
+    const runId = activeExecRunIdRef.current;
+    if (runId && localShellActive) {
+      await localShellCancelExec(runId).catch(() => {});
+      showToast('Stopping command...');
+    }
+  }
+
   async function handleRunCommand(command: string) {
     if (localShellActive) {
-      const targetKey = activeProjectId || 'phone-linux';
+      const targetKey = activeProjectId || 'starter-app';
+      const runId = makeId();
+      activeExecRunIdRef.current = runId;
       setRunningCommand(true);
+      setStreamingTerminal({ runId, command, lines: [] });
       try {
-        const result = await localShellExec(command);
+        const result = await localShellExec(command, undefined, {
+          projectId: activeProjectId || undefined,
+          runId,
+        });
         const entry: TerminalEntry = {
           id: makeId(),
           command,
@@ -851,6 +961,7 @@ export default function App() {
           [targetKey]: [...(prev[targetKey] ?? []), entry],
         }));
         await loadFiles(activeProjectId);
+        setPreviewVersion((v) => v + 1);
       } catch (err) {
         const entry: TerminalEntry = {
           id: makeId(),
@@ -866,6 +977,8 @@ export default function App() {
           [targetKey]: [...(prev[targetKey] ?? []), entry],
         }));
       } finally {
+        activeExecRunIdRef.current = null;
+        setStreamingTerminal(null);
         setRunningCommand(false);
       }
       return;
@@ -965,6 +1078,21 @@ export default function App() {
       return;
     }
 
+    if (localShellActive) {
+      try {
+        const created = await localShellCreateProject(name);
+        setProjects((prev) => [created, ...prev]);
+        setActiveProjectId(created.id);
+        setNewProjectName('');
+        setShowNewProjectModal(false);
+        setWorkspaceTab('preview');
+        showToast(`Created ${created.name}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to create Phone Linux project.');
+      }
+      return;
+    }
+
     const res = await fetch(resolveApiUrl('/api/projects', appSettings.backendUrl), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -989,6 +1117,18 @@ export default function App() {
     const trimmed = renameValue.trim();
     if (!trimmed) return;
 
+    if (localShellActive) {
+      try {
+        const renamed = await localShellRenameProject(activeProjectId, trimmed);
+        setProjects((prev) => prev.map((p) => (p.id === renamed.id ? renamed : p)));
+        setShowRenameModal(false);
+        showToast(`Renamed to ${renamed.name}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to rename project.');
+      }
+      return;
+    }
+
     const res = await fetch(
       resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}`, appSettings.backendUrl),
       {
@@ -1011,14 +1151,23 @@ export default function App() {
     if (!activeProjectId || openHands || projects.length <= 1) return;
     const deletedId = activeProjectId;
     const deletedName = projects.find((p) => p.id === deletedId)?.name || 'project';
-    const res = await fetch(
-      resolveApiUrl(`/api/projects/${encodeURIComponent(deletedId)}`, appSettings.backendUrl),
-      { method: 'DELETE' }
-    );
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    if (!res.ok) {
-      showToast(data.error || 'Unable to delete project.');
-      return;
+    if (localShellActive) {
+      try {
+        await localShellDeleteProject(deletedId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to delete project.');
+        return;
+      }
+    } else {
+      const res = await fetch(
+        resolveApiUrl(`/api/projects/${encodeURIComponent(deletedId)}`, appSettings.backendUrl),
+        { method: 'DELETE' }
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        showToast(data.error || 'Unable to delete project.');
+        return;
+      }
     }
     const remaining = projects.filter((p) => p.id !== deletedId);
     setProjects(remaining);
@@ -1057,7 +1206,7 @@ export default function App() {
       for (const file of files) {
         if (localShellActive) {
           try {
-            const data = await localShellReadFile(file.path);
+            const data = await localShellReadFile(file.path, activeProjectId || undefined);
             zip.file(`${slug}/${file.path}`, data.content);
           } catch {
             // Skip unreadable binary files over 2MB text limit
@@ -1136,17 +1285,32 @@ export default function App() {
       }));
       setAgentRunning(true);
       setLiveSteps([]);
+      setLivePlan([]);
 
       const collectedSteps: AgentToolStep[] = [];
+      let latestPlan: AgentPlanItem[] = [];
       const controller = new AbortController();
       agentAbortRef.current = controller;
 
       try {
+        const snapshotId = await localShellCaptureSnapshot(
+          activeProjectId || undefined,
+          promptText.slice(0, 60)
+        );
+        if (snapshotId) {
+          setSnapshotIdsByProject((prev) => ({
+            ...prev,
+            [targetKey]: [...(prev[targetKey] ?? []), snapshotId],
+          }));
+        }
+
         const result = await runLocalShellAgentTurn({
+          projectId: activeProjectId || undefined,
           arch: localShellStatus?.arch,
           backendUrl: appSettings.backendUrl,
           message: promptText,
           history: priorMessages.map((m) => ({ role: m.role, content: m.content })),
+          reasoningMode,
           signal: controller.signal,
           callbacks: {
             onToolStart: (step) => {
@@ -1159,8 +1323,13 @@ export default function App() {
               else collectedSteps.push(finished);
               setLiveSteps([...collectedSteps]);
             },
+            onPlanUpdate: (steps) => {
+              latestPlan = steps;
+              setLivePlan(steps);
+            },
             onFilesChanged: () => {
               void loadFiles(targetKey);
+              setPreviewVersion((v) => v + 1);
             },
             onTerminalEntry: (entry) => {
               setTerminalByProject((prev) => ({
@@ -1183,12 +1352,16 @@ export default function App() {
               role: 'assistant',
               content: result.text,
               toolSteps: [...collectedSteps],
+              plan: latestPlan.length > 0 ? latestPlan : undefined,
+              modelUsed: result.modelUsed,
               sources: result.sources,
+              snapshotId: snapshotId ?? undefined,
               timestamp: nowLabel(),
             },
           ],
         }));
         await loadFiles(targetKey);
+        setPreviewVersion((v) => v + 1);
       } catch (err) {
         const cancelled = err instanceof Error && err.name === 'AbortError';
         setMessagesByProject((prev) => ({
@@ -1204,6 +1377,7 @@ export default function App() {
                   ? err.message
                   : 'Phone Linux agent error.',
               toolSteps: [...collectedSteps],
+              plan: latestPlan.length > 0 ? latestPlan : undefined,
               timestamp: nowLabel(),
               cancelled,
               error: !cancelled,
@@ -1214,6 +1388,7 @@ export default function App() {
         agentAbortRef.current = null;
         setAgentRunning(false);
         setLiveSteps([]);
+        setLivePlan([]);
       }
       return;
     }
@@ -1429,10 +1604,13 @@ export default function App() {
 
     setAgentRunning(true);
     setLiveSteps([]);
+    setLivePlan([]);
 
     const collectedSteps: AgentToolStep[] = [];
+    let latestPlan: AgentPlanItem[] = [];
     let finalText = '';
     let finalSources: WebSource[] = [];
+    let finalModelUsed: string | undefined;
     let failedError: string | null = null;
     let createdSnapshotId: string | undefined;
     let wasCancelled = false;
@@ -1449,6 +1627,7 @@ export default function App() {
           projectId,
           message: promptText,
           history: priorMessages.map((m) => ({ role: m.role, content: m.content })),
+          reasoningMode,
         }),
       });
 
@@ -1515,9 +1694,15 @@ export default function App() {
                 },
               ],
             }));
+          } else if (eventName === 'plan_update') {
+            if (Array.isArray(payload.steps)) {
+              latestPlan = payload.steps as AgentPlanItem[];
+              setLivePlan(latestPlan);
+            }
           } else if (eventName === 'assistant_message') {
             finalText = typeof payload.text === 'string' ? payload.text : '';
             finalSources = Array.isArray(payload.sources) ? (payload.sources as WebSource[]) : [];
+            finalModelUsed = typeof payload.modelUsed === 'string' ? payload.modelUsed : undefined;
           } else if (eventName === 'snapshot_created') {
             if (typeof payload.snapshotId === 'string') {
               createdSnapshotId = payload.snapshotId;
@@ -1571,6 +1756,8 @@ export default function App() {
               role: 'assistant',
               content: finalText || 'Done.',
               toolSteps: [...collectedSteps],
+              plan: latestPlan.length > 0 ? latestPlan : undefined,
+              modelUsed: finalModelUsed,
               sources: finalSources,
               timestamp: nowLabel(),
               snapshotId: createdSnapshotId,
@@ -1624,6 +1811,7 @@ export default function App() {
       agentAbortRef.current = null;
       setAgentRunning(false);
       setLiveSteps([]);
+      setLivePlan([]);
     }
   }
 
@@ -1635,6 +1823,23 @@ export default function App() {
     if (!activeProjectId || openHands) return;
     setUndoingSnapshotId(snapshotId);
     try {
+      if (localShellActive) {
+        await localShellRestoreSnapshot(snapshotId, activeProjectId);
+        setMessagesByProject((prev) => ({
+          ...prev,
+          [activeProjectId]: (prev[activeProjectId] ?? []).map((m) =>
+            m.snapshotId === snapshotId ? { ...m, snapshotUndone: true } : m
+          ),
+        }));
+        await loadFiles(activeProjectId);
+        await loadSnapshots(activeProjectId);
+        if (selectedPath) {
+          await loadFileContent(activeProjectId, selectedPath);
+        }
+        setPreviewVersion((v) => v + 1);
+        showToast('Restored Phone Linux snapshot');
+        return;
+      }
       const res = await fetch(
         resolveApiUrl(`/api/projects/${encodeURIComponent(activeProjectId)}/undo`, appSettings.backendUrl),
         {
@@ -1661,6 +1866,8 @@ export default function App() {
       }
       setPreviewVersion((v) => v + 1);
       showToast('Restored workspace snapshot');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not undo changes.');
     } finally {
       setUndoingSnapshotId(null);
     }
@@ -1936,6 +2143,9 @@ export default function App() {
             messages={messages}
             running={agentRunning}
             liveSteps={liveSteps}
+            livePlan={livePlan}
+            reasoningMode={reasoningMode}
+            onReasoningModeChange={setReasoningMode}
             onSend={handleSendPrompt}
             onStop={handleStopAgent}
             onClearChat={() =>
@@ -1951,13 +2161,20 @@ export default function App() {
           <WorkspacePane
             projectId={openHands ? '' : activeProjectId}
             backendUrl={appSettings.backendUrl}
+            previewUrlOverride={localShellActive ? localPreviewUrl : null}
             activeTab={workspaceTab}
             onTabChange={setWorkspaceTab}
             previewVersion={previewVersion}
             onRefreshPreview={() => {
               setPreviewErrors([]);
               setPreviewVersion((v) => v + 1);
-              if (openHands && activeProjectId) {
+              if (localShellActive) {
+                void localShellStartPreviewServer(activeProjectId || undefined)
+                  .then((info) => {
+                    if (info?.url) setLocalPreviewUrl(info.url);
+                  })
+                  .catch(() => {});
+              } else if (openHands && activeProjectId) {
                 void loadOpenHandsEvents(openHands, activeProjectId);
                 void loadFiles(activeProjectId);
               }
@@ -1974,7 +2191,9 @@ export default function App() {
             savingFile={savingFile}
             savedNotice={savedNotice}
             terminalEntries={terminalEntries}
+            streamingTerminal={streamingTerminal}
             onRunCommand={handleRunCommand}
+            onCancelCommand={handleCancelCommand}
             runningCommand={runningCommand}
           />
         </div>
@@ -2022,11 +2241,21 @@ export default function App() {
           if (active) {
             setOpenHands(null);
             setProotConnection(null);
-            setWorkspaceTab('terminal');
-          } else {
             setWorkspaceTab('preview');
+            void localShellListProjects()
+              .then((list) => {
+                if (list.length > 0) {
+                  setProjects(list);
+                  setActiveProjectId(list[0].id);
+                  void loadFiles(list[0].id);
+                }
+              })
+              .catch(() => {});
+          } else {
+            setLocalPreviewUrl(null);
+            setWorkspaceTab('preview');
+            void loadProjects(null);
           }
-          void loadFiles(activeProjectId);
         }}
         prootConnection={prootConnection}
         onConnectProot={(conn) => {

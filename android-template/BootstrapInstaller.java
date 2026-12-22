@@ -174,50 +174,113 @@ public final class BootstrapInstaller {
             line -> emit(listener, "packages", 82, "Upgrading base packages...", line)
         );
 
-        emit(listener, "packages", 84, "Installing git, Node.js, npm, Python, curl & ripgrep...", null);
+        emit(listener, "packages", 82, "Installing git, Node.js LTS (with npm), Python, curl & ripgrep...", null);
+        // Note: In Termux repositories, npm is bundled inside nodejs-lts or nodejs (mutually exclusive).
+        // Never request a separate "npm" apt package alongside nodejs-lts/nodejs.
         int installCode = runShellStreaming(
             ctx,
             "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
                 + "-o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" "
-                + "git nodejs-lts npm python curl ripgrep openssh",
+                + "git nodejs-lts python curl ripgrep openssh",
             homeDir,
-            line -> emit(listener, "packages", 92, "Installing toolchain...", line)
+            line -> emit(listener, "packages", 88, "Installing toolchain...", line)
         );
         if (installCode != 0) {
-            emit(listener, "packages", 86, "Retrying toolchain installation with standard nodejs package...", null);
+            emit(listener, "packages", 86, "Retrying toolchain install with standard nodejs package...", null);
+            runShellStreaming(
+                ctx,
+                "DEBIAN_FRONTEND=noninteractive apt-get remove -y nodejs-lts >/dev/null 2>&1 || true",
+                homeDir,
+                null
+            );
             runShellChecked(
                 ctx,
                 "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
                     + "-o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" "
-                    + "git nodejs npm python curl ripgrep openssh",
+                    + "git nodejs python curl ripgrep openssh",
                 homeDir,
-                line -> emit(listener, "packages", 93, "Installing toolchain...", line)
+                line -> emit(listener, "packages", 90, "Installing toolchain...", line)
             );
         }
 
-        emit(listener, "verify", 96, "Verifying git, node, and python3...", null);
+        emit(listener, "verify", 92, "Relocating Node.js/npm shims and verifying toolchain...", null);
+        repairNodeNpmShims(usrDir);
+
         int verifyCode = runShellStreaming(
             ctx,
-            "git --version && node --version && python3 --version",
+            "command -v git >/dev/null && command -v node >/dev/null && command -v npm >/dev/null && command -v python3 >/dev/null "
+                + "&& git --version && node --version && npm --version && python3 --version",
             workspaceDir,
-            line -> emit(listener, "verify", 98, "Verified: " + line, line)
+            line -> emit(listener, "verify", 95, "Verified: " + line, line)
         );
+
         if (verifyCode != 0) {
-            emit(listener, "verify", 97, "Installing npm package explicitly...", null);
-            runShellChecked(
+            emit(listener, "verify", 94, "npm or Node.js tool missing — diagnosing and repairing...", null);
+            runShellStreaming(
                 ctx,
-                "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" npm",
+                "echo \"[diag] which node: $(command -v node || echo missing)\"; "
+                    + "echo \"[diag] which npm: $(command -v npm || echo missing)\"; "
+                    + "ls -la \"$PREFIX/bin/node\" \"$PREFIX/bin/npm\" \"$PREFIX/bin/npx\" 2>&1 || true; "
+                    + "ls -la \"$PREFIX/lib/node_modules\" 2>&1 || true; "
+                    + "dpkg -l 'node*' 2>&1 || true",
                 homeDir,
-                line -> emit(listener, "verify", 98, "Installing npm: " + line, line)
+                line -> emit(listener, "verify", 95, line, line)
+            );
+
+            // Reinstall nodejs-lts cleanly so bundled npm bin/lib entries are restored & relocated
+            int repairCode = runShellStreaming(
+                ctx,
+                "DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; "
+                    + "DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall --no-install-recommends "
+                    + "-o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" nodejs-lts",
+                homeDir,
+                line -> emit(listener, "verify", 96, "Repairing Node.js LTS: " + line, line)
+            );
+            if (repairCode != 0) {
+                runShellStreaming(
+                    ctx,
+                    "DEBIAN_FRONTEND=noninteractive apt-get remove -y nodejs-lts >/dev/null 2>&1 || true; "
+                        + "DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall --no-install-recommends "
+                        + "-o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" nodejs",
+                    homeDir,
+                    line -> emit(listener, "verify", 96, "Repairing Node.js: " + line, line)
+                );
+            }
+            repairNodeNpmShims(usrDir);
+
+            // Final fallback: link bundled npm-cli.js directly if npm package exists under lib/node_modules/npm
+            runShellStreaming(
+                ctx,
+                "if ! command -v npm >/dev/null && [ -f \"$PREFIX/lib/node_modules/npm/bin/npm-cli.js\" ]; then "
+                    + "ln -sf \"$PREFIX/lib/node_modules/npm/bin/npm-cli.js\" \"$PREFIX/bin/npm\" && chmod 0755 \"$PREFIX/bin/npm\"; "
+                    + "fi; "
+                    + "if ! command -v npx >/dev/null && [ -f \"$PREFIX/lib/node_modules/npm/bin/npx-cli.js\" ]; then "
+                    + "ln -sf \"$PREFIX/lib/node_modules/npm/bin/npx-cli.js\" \"$PREFIX/bin/npx\" && chmod 0755 \"$PREFIX/bin/npx\"; "
+                    + "fi",
+                homeDir,
+                line -> emit(listener, "verify", 97, line, line)
             );
         }
 
-        runShellChecked(
+        // Verify all 4 tools explicitly with clear missing-tool error message
+        int finalCode = runShellStreaming(
             ctx,
-            "git --version && node --version && npm --version && python3 --version",
+            "MISSING=\"\"; "
+                + "command -v git >/dev/null || MISSING=\"$MISSING git\"; "
+                + "command -v node >/dev/null || MISSING=\"$MISSING node\"; "
+                + "command -v npm >/dev/null || MISSING=\"$MISSING npm\"; "
+                + "command -v python3 >/dev/null || MISSING=\"$MISSING python3\"; "
+                + "if [ -n \"$MISSING\" ]; then echo \"Missing required tools:$MISSING\" >&2; exit 127; fi; "
+                + "git --version && node --version && npm --version && python3 --version",
             workspaceDir,
             line -> emit(listener, "verify", 99, "Verified: " + line, line)
         );
+        if (finalCode != 0) {
+            throw new IOException(
+                "Toolchain verification failed (exit " + finalCode
+                    + "). Tap Clean Reinstall in Settings → Phone Linux to rebuild the runtime."
+            );
+        }
 
         File marker = new File(usrDir, MARKER_FILENAME);
         try (FileOutputStream fos = new FileOutputStream(marker, false)) {
@@ -225,6 +288,48 @@ public final class BootstrapInstaller {
         }
 
         emit(listener, "ready", 100, "Built-in Phone Linux environment ready!", "Setup complete.");
+    }
+
+    private static void repairNodeNpmShims(File usrDir) {
+        String[] relPaths = new String[] {
+            "bin/node",
+            "bin/npm",
+            "bin/npx",
+            "bin/corepack",
+            "lib/node_modules/npm/bin/npm-cli.js",
+            "lib/node_modules/npm/bin/npx-cli.js"
+        };
+        for (String rel : relPaths) {
+            File target = new File(usrDir, rel);
+            if (!target.exists() && !TermuxRelocation.isSymlink(target)) {
+                continue;
+            }
+            try {
+                if (TermuxRelocation.isSymlink(target)) {
+                    String linkDest = Os.readlink(target.getAbsolutePath());
+                    String relocatedDest = TermuxRelocation.replacePackageString(linkDest);
+                    if (!relocatedDest.equals(linkDest)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        target.delete();
+                        Os.symlink(relocatedDest, target.getAbsolutePath());
+                    }
+                }
+                if (target.isFile()) {
+                    TermuxRelocation.relocateFileContents(target);
+                    Os.chmod(target.getAbsolutePath(), 0755);
+                }
+            } catch (Throwable ignored) {
+                // Best-effort repair for individual Node/npm shim entries
+            }
+        }
+        File npmModulesDir = new File(usrDir, "lib/node_modules/npm");
+        if (npmModulesDir.isDirectory()) {
+            try {
+                TermuxRelocation.relocateTree(npmModulesDir);
+            } catch (Throwable ignored) {
+                // Best-effort relocation sweep
+            }
+        }
     }
 
     private static void emit(Listener listener, String stage, int progress, String message, String logLine) {

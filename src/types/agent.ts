@@ -29,10 +29,16 @@ export interface WebSource {
   title?: string;
 }
 
+export interface AgentPlanItem {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed';
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  plan?: AgentPlanItem[];
   toolSteps?: AgentToolStep[];
   sources?: WebSource[];
   timestamp: string;
@@ -40,6 +46,7 @@ export interface ChatMessage {
   cancelled?: boolean;
   snapshotId?: string;
   snapshotUndone?: boolean;
+  modelUsed?: string;
 }
 
 export interface PreviewErrorEvent {
