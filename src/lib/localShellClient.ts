@@ -3,6 +3,7 @@ import type {
   AgentPlanItem,
   AgentToolStep,
   AutonomyMode,
+  BrowserScreenshotInfo,
   ProjectSummary,
   WebSource,
   WorkspaceFileEntry,
@@ -23,6 +24,13 @@ import {
   type MultiEditOp,
   type ProjectMemory,
 } from './agentIntelligence';
+import {
+  extractMissingCliTool,
+  normalizeLocalInspectArgs,
+  resolveLocalBuildPlan,
+  resolveLocalDiagnosticsPlan,
+  selectInspectUploadPaths,
+} from './localShellHelpers';
 
 export interface LocalShellToolsStatus {
   bash: string;
@@ -140,6 +148,24 @@ export interface LocalShellBridge {
     projectId?: string;
     path: string;
   }) => Promise<{ ok: boolean; path: string }>;
+  inspectBrowser?: (options: {
+    projectId?: string;
+    viewport?: 'both' | 'desktop' | 'mobile';
+    path?: string;
+    fullPage?: boolean;
+    actions?: Array<{ type: 'click' | 'fill' | 'wait'; selector?: string; text?: string; ms?: number }>;
+  }) => Promise<{
+    ok: boolean;
+    projectId: string;
+    path: string;
+    checkedAt: string;
+    durationMs: number;
+    browserAvailable: boolean;
+    viewports: unknown[];
+    screenshots: BrowserScreenshotInfo[];
+    summary: string;
+    error?: string;
+  }>;
   addListener?: <T = unknown>(
     eventName: string,
     listenerFunc: (event: T) => void
@@ -522,6 +548,7 @@ export async function runLocalShellAgentTurn(options: {
       const startedAt = Date.now();
       let resultStr = '';
       let isError = false;
+      let stepScreenshots: BrowserScreenshotInfo[] | undefined;
 
       try {
         switch (call.name) {
@@ -784,37 +811,77 @@ export async function runLocalShellAgentTurn(options: {
             break;
           }
           case 'build_project': {
-            const buildCmd =
-              existingMemory.buildCommand?.trim() ||
-              (files.some((f) => f.path === 'package.json') ? 'npm run build' : '');
-            if (!buildCmd) {
+            const list = await localShellListFiles(projectId);
+            const filePaths = list.map((f) => f.path);
+            let pkgJson: string | null = null;
+            if (filePaths.includes('package.json')) {
+              try {
+                pkgJson = (await localShellReadFile('package.json', projectId)).content;
+              } catch {
+                pkgJson = null;
+              }
+            }
+            const plan = resolveLocalBuildPlan({
+              explicitCommand: typeof args.command === 'string' ? args.command : undefined,
+              memoryBuildCommand: existingMemory.buildCommand,
+              filePaths,
+              packageJsonContent: pkgJson,
+            });
+            if (!plan.ok) {
               resultStr = JSON.stringify({
                 ok: false,
-                error: 'No buildCommand configured and no package.json found. Pass or run your build command via run_command.',
+                error: plan.error,
               });
               isError = true;
               break;
             }
-            const exec = await localShellExec(buildCmd, undefined, { projectId, timeoutSec: 180 });
-            callbacks.onTerminalEntry({ command: buildCmd, ...exec });
+            let exec = await localShellExec(plan.wrappedCommand, undefined, {
+              projectId,
+              timeoutSec: 240,
+            });
+            if (exec.exitCode !== 0 && plan.hasPackageJson) {
+              const missingTool = extractMissingCliTool(`${exec.stderr}\n${exec.stdout}`);
+              if (missingTool) {
+                const extraPkg = missingTool === 'tsc' ? 'typescript' : missingTool === 'vite' ? 'vite' : '';
+                const repairCmd = extraPkg
+                  ? `export PATH="$PWD/node_modules/.bin:$PATH" && npm install --no-audit --no-fund && ( [ -x "./node_modules/.bin/${missingTool}" ] || npm install --no-save --no-audit --no-fund ${extraPkg} ) && ${plan.baseCommand}`
+                  : `export PATH="$PWD/node_modules/.bin:$PATH" && npm install --no-audit --no-fund && ${plan.baseCommand}`;
+                exec = await localShellExec(repairCmd, undefined, { projectId, timeoutSec: 240 });
+              }
+            }
+            callbacks.onTerminalEntry({ command: plan.baseCommand, ...exec });
             callbacks.onFilesChanged();
             isError = exec.exitCode !== 0;
-            resultStr = JSON.stringify({ command: buildCmd, ...exec });
+            resultStr = JSON.stringify({ ok: exec.exitCode === 0, command: plan.baseCommand, ...exec });
             break;
           }
           case 'check_diagnostics': {
             const list = await localShellListFiles(projectId);
-            const hasTs = list.some((f) => f.path === 'tsconfig.json');
-            const hasPy = list.some((f) => f.path.endsWith('.py'));
-            const cmd = hasTs
-              ? 'npx --no-install tsc --noEmit'
-              : hasPy
-                ? 'python3 -m compileall -q .'
-                : 'node --version';
-            const exec = await localShellExec(cmd, undefined, { projectId, timeoutSec: 60 });
-            callbacks.onTerminalEntry({ command: cmd, ...exec });
+            const filePaths = list.map((f) => f.path);
+            let pkgJson: string | null = null;
+            if (filePaths.includes('package.json')) {
+              try {
+                pkgJson = (await localShellReadFile('package.json', projectId)).content;
+              } catch {
+                pkgJson = null;
+              }
+            }
+            const diagPlan = resolveLocalDiagnosticsPlan({
+              filePaths,
+              packageJsonContent: pkgJson,
+            });
+            const exec = await localShellExec(diagPlan.wrappedCommand, undefined, {
+              projectId,
+              timeoutSec: 120,
+            });
+            callbacks.onTerminalEntry({ command: diagPlan.displayCommand, ...exec });
             isError = exec.exitCode !== 0;
-            resultStr = JSON.stringify({ ok: exec.exitCode === 0, command: cmd, ...exec });
+            resultStr = JSON.stringify({
+              ok: exec.exitCode === 0,
+              kind: diagPlan.kind,
+              command: diagPlan.displayCommand,
+              ...exec,
+            });
             break;
           }
           case 'check_preview': {
@@ -828,6 +895,143 @@ export async function runLocalShellAgentTurn(options: {
               note: hasIndex
                 ? 'Live preview is served locally over loopback in the Preview tab.'
                 : 'No index.html or dist/index.html found yet (expected for CLI/backend projects, or run your build script for web frameworks).',
+            });
+            break;
+          }
+          case 'inspect_browser': {
+            const inspectReq = normalizeLocalInspectArgs(args);
+            const bridge = getNativeLocalShell();
+            let inspection:
+              | {
+                  ok: boolean;
+                  projectId?: string;
+                  path: string;
+                  checkedAt: string;
+                  durationMs: number;
+                  browserAvailable: boolean;
+                  viewports: unknown[];
+                  screenshots: BrowserScreenshotInfo[];
+                  summary: string;
+                  error?: string;
+                }
+              | null = null;
+
+            if (bridge?.inspectBrowser) {
+              try {
+                const nativeRes = await bridge.inspectBrowser({
+                  projectId,
+                  viewport: inspectReq.viewport,
+                  path: inspectReq.path,
+                  fullPage: inspectReq.fullPage,
+                  actions: inspectReq.actions,
+                });
+                if (nativeRes && nativeRes.browserAvailable !== false) {
+                  inspection = nativeRes;
+                }
+              } catch {
+                // Fall back to stateless cloud Playwright inspection below
+              }
+            }
+
+            if (!inspection) {
+              const list = await localShellListFiles(projectId);
+              const allPaths = list.map((f) => f.path);
+              const hasBuiltDist = allPaths.includes('dist/index.html');
+              const uploadPaths = hasBuiltDist
+                ? allPaths.filter((p) => p.startsWith('dist/')).slice(0, 60)
+                : selectInspectUploadPaths(allPaths, 60);
+
+              const bundleFiles: Array<{ path: string; content: string }> = [];
+              for (const rawPath of uploadPaths) {
+                try {
+                  const file = await localShellReadFile(rawPath, projectId);
+                  let targetPath = rawPath;
+                  let content = file.content;
+                  if (hasBuiltDist && rawPath.startsWith('dist/')) {
+                    targetPath = rawPath.slice('dist/'.length);
+                    if (targetPath === 'index.html') {
+                      content = content.replace(/(href|src)=["']\/(assets\/[^"']+)["']/gi, '$1="./$2"');
+                    }
+                  }
+                  bundleFiles.push({ path: targetPath, content });
+                } catch {
+                  // skip unreadable file
+                }
+              }
+
+              const inspectRes = await fetch(resolveApiUrl('/api/inspect-files', backendUrl), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  files: bundleFiles,
+                  viewport: inspectReq.viewport,
+                  path: inspectReq.path,
+                  fullPage: inspectReq.fullPage,
+                  actions: inspectReq.actions,
+                }),
+              });
+              const payload = (await inspectRes.json().catch(() => ({}))) as {
+                ok?: boolean;
+                projectId?: string;
+                path?: string;
+                checkedAt?: string;
+                durationMs?: number;
+                browserAvailable?: boolean;
+                viewports?: Array<{ screenshotUrl?: string } & Record<string, unknown>>;
+                screenshots?: BrowserScreenshotInfo[];
+                summary?: string;
+                error?: string;
+              };
+              if (!inspectRes.ok) {
+                throw new Error(payload.error || `Browser inspection failed (HTTP ${inspectRes.status}).`);
+              }
+              const resolvedShots = (payload.screenshots ?? []).map((shot) => ({
+                ...shot,
+                url: shot.url.startsWith('/') ? resolveApiUrl(shot.url, backendUrl) : shot.url,
+              }));
+              inspection = {
+                ok: Boolean(payload.ok),
+                projectId: payload.projectId,
+                path: payload.path || '/',
+                checkedAt: payload.checkedAt || new Date().toISOString(),
+                durationMs: payload.durationMs || 0,
+                browserAvailable: payload.browserAvailable ?? true,
+                viewports: (payload.viewports ?? []).map((vp) => ({
+                  ...vp,
+                  screenshotUrl:
+                    typeof vp.screenshotUrl === 'string' && vp.screenshotUrl.startsWith('/')
+                      ? resolveApiUrl(vp.screenshotUrl, backendUrl)
+                      : vp.screenshotUrl,
+                })),
+                screenshots: resolvedShots,
+                summary: payload.summary || 'Browser inspection completed.',
+                error: payload.error,
+              };
+            }
+
+            isError = !inspection.browserAvailable;
+            stepScreenshots =
+              inspection.screenshots && inspection.screenshots.length > 0
+                ? inspection.screenshots
+                : undefined;
+            const compactViewports = (inspection.viewports ?? []).map((vp) => {
+              const v = vp as Record<string, unknown>;
+              const out: Record<string, unknown> = { ...v };
+              // Strip huge inline data URIs from LLM prompt JSON while keeping UI thumbnail rendering intact
+              if (typeof out.screenshotUrl === 'string' && out.screenshotUrl.startsWith('data:')) {
+                out.screenshotCaptured = true;
+                delete out.screenshotUrl;
+              }
+              return out;
+            });
+            resultStr = JSON.stringify({
+              ok: inspection.ok,
+              path: inspection.path,
+              durationMs: inspection.durationMs,
+              browserAvailable: inspection.browserAvailable,
+              summary: inspection.summary,
+              error: inspection.error,
+              viewports: compactViewports,
             });
             break;
           }
@@ -895,6 +1099,7 @@ export async function runLocalShellAgentTurn(options: {
         status: isError ? 'error' : 'done',
         result: resultStr.slice(0, 2000),
         durationMs: Date.now() - startedAt,
+        ...(stepScreenshots ? { screenshots: stepScreenshots } : {}),
       });
 
       nextResults.push({

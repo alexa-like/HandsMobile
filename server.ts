@@ -552,6 +552,57 @@ async function createServer() {
     }
   });
 
+  // Stateless Playwright browser inspection for remote Phone Linux / PRoot workspaces
+  app.post('/api/inspect-files', express.json({ limit: '6mb' }), async (req, res) => {
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    if (rawFiles.length === 0) {
+      res.status(400).json({ error: 'Provide at least one project file to inspect.' });
+      return;
+    }
+
+    const tempProjectId = `inspect-${crypto.randomBytes(6).toString('hex')}`;
+    const tempDir = ensureWorkspaceDir(tempProjectId);
+    try {
+      let writtenCount = 0;
+      for (const item of rawFiles.slice(0, 80)) {
+        if (!item || typeof item !== 'object') continue;
+        const relPath = typeof item.path === 'string' ? item.path.trim() : '';
+        const content = typeof item.content === 'string' ? item.content : '';
+        if (!relPath || Buffer.byteLength(content, 'utf-8') > 1024 * 1024) continue;
+        writeWorkspaceFile(tempDir, relPath, content);
+        writtenCount += 1;
+      }
+      if (writtenCount === 0) {
+        res.status(400).json({ error: 'No valid inspectable project files were provided.' });
+        return;
+      }
+
+      const rawViewport = req.body?.viewport;
+      const viewport =
+        rawViewport === 'desktop' || rawViewport === 'mobile' || rawViewport === 'both'
+          ? rawViewport
+          : 'both';
+      const subPath = sanitizePreviewSubPath(req.body?.path);
+      const actions = normalizeInspectActions(req.body?.actions);
+      const fullPage = Boolean(req.body?.fullPage);
+      const result = await inspectProjectInBrowser({
+        projectId: tempProjectId,
+        port: PORT,
+        subPath,
+        viewport,
+        actions,
+        fullPage,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Stateless browser inspection failed.' });
+    } finally {
+      if (fs.existsSync(tempDir)) {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
+  });
+
   // Upload files or images into the project workspace
   app.post('/api/projects/:projectId/upload', express.json({ limit: '15mb' }), (req, res) => {
     const { projectId } = req.params;

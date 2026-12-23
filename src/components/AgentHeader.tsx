@@ -68,12 +68,12 @@ export function AgentHeader({
 }: AgentHeaderProps) {
   return (
     <>
-      <header className="h-[52px] md:h-14 shrink-0 bg-white border-b border-[#E2E6EC] px-3 md:px-5 flex items-center justify-between gap-3 md:gap-6">
-        <span className="font-display text-base md:text-lg font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0">
+      <header className="h-[52px] md:h-14 shrink-0 bg-white border-b border-[#E2E6EC] px-2.5 md:px-5 flex items-center justify-between gap-2 md:gap-6">
+        <span className="font-display text-[15px] md:text-lg font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0">
           HandsMobile
         </span>
 
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 md:gap-2 min-w-0 flex-1">
           <label htmlFor="project-select" className="sr-only">
             Active project
           </label>
@@ -81,7 +81,7 @@ export function AgentHeader({
             id="project-select"
             value={activeProjectId}
             onChange={(e) => onSelectProject(e.target.value)}
-            className="h-9 max-w-[105px] sm:max-w-[165px] md:max-w-[200px] px-2 text-xs md:text-sm font-medium text-[#0F172A] bg-[#F6F7F9] border border-[#E2E6EC] rounded-lg truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] cursor-pointer"
+            className="h-9 min-w-0 w-full max-w-[96px] sm:max-w-[165px] md:max-w-[200px] px-2 text-xs md:text-sm font-medium text-[#0F172A] bg-[#F6F7F9] border border-[#E2E6EC] rounded-lg truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] cursor-pointer"
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -116,7 +116,7 @@ export function AgentHeader({
             type="button"
             onClick={onNewProject}
             aria-label="Create new project"
-            className="inline-flex items-center justify-center gap-1.5 h-9 px-2.5 md:px-3 text-xs font-medium text-[#0F172A] bg-[#F6F7F9] hover:bg-[#E2E6EC] border border-[#E2E6EC] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center justify-center gap-1.5 h-9 px-2 md:px-3 text-xs font-medium text-[#0F172A] bg-[#F6F7F9] hover:bg-[#E2E6EC] border border-[#E2E6EC] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" aria-hidden="true" />
             <span className="hidden lg:inline">New Project</span>

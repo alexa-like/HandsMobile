@@ -77,6 +77,8 @@ public final class BootstrapInstaller {
         env.put("LANG", "en_US.UTF-8");
         env.put("LD_LIBRARY_PATH", PREFIX_PATH + "/lib");
         env.put("PATH", PREFIX_PATH + "/bin:/system/bin:/system/xbin");
+        env.put("SHELL", PREFIX_PATH + "/bin/sh");
+        env.put("npm_config_script_shell", PREFIX_PATH + "/bin/sh");
         env.put("SSL_CERT_FILE", PREFIX_PATH + "/etc/tls/cert.pem");
         env.put("CURL_CA_BUNDLE", PREFIX_PATH + "/etc/tls/cert.pem");
         env.put("npm_config_cache", HOME_PATH + "/.npm");

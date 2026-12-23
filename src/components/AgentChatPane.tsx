@@ -88,7 +88,12 @@ function isSafeHttpUrl(url: string): boolean {
 }
 
 function isSafeScreenshotUrl(url: string): boolean {
-  return /^\/api\/projects\/[a-zA-Z0-9_-]+\/screenshots\/[a-zA-Z0-9._-]+\.png$/i.test(url.trim());
+  const trimmed = url.trim();
+  return (
+    /^(?:https?:\/\/[^\s/]+)?\/api\/projects\/[a-zA-Z0-9_-]+\/screenshots\/[a-zA-Z0-9._-]+\.png$/i.test(
+      trimmed
+    ) || /^data:image\/png;base64,[A-Za-z0-9+/=]+$/i.test(trimmed)
+  );
 }
 
 function ChangesSummaryCard({ changes }: { changes: AgentFileChange[] }) {

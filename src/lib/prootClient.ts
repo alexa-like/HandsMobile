@@ -1,5 +1,24 @@
-import type { AgentToolStep, WebSource, WorkspaceFileEntry } from '../types/agent';
+import type { AgentToolStep, BrowserScreenshotInfo, WebSource, WorkspaceFileEntry } from '../types/agent';
 import { resolveApiUrl } from './appConfig';
+import {
+  applyAtomicEdits,
+  computeLineDiffStats,
+  extractFileOutline,
+  mergeProjectMemory,
+  normalizePlanSteps,
+  parseProjectMemory,
+  searchTextInFiles,
+  sliceFileWithLineNumbers,
+  type MultiEditOp,
+  type ProjectMemory,
+} from './agentIntelligence';
+import {
+  extractMissingCliTool,
+  normalizeLocalInspectArgs,
+  resolveLocalBuildPlan,
+  resolveLocalDiagnosticsPlan,
+  selectInspectUploadPaths,
+} from './localShellHelpers';
 
 export interface ProotConnection {
   baseUrl: string;
@@ -183,6 +202,15 @@ export async function runProotAgentTurn(options: {
 }): Promise<{ text: string; sources: WebSource[] }> {
   const { conn, backendUrl, message, history, signal, callbacks } = options;
   const files = await prootListFiles(conn);
+  let existingMemory: ProjectMemory = parseProjectMemory('');
+  if (files.some((f) => f.path === '.handsmobile/memory.json')) {
+    try {
+      const memFile = await prootReadFile(conn, '.handsmobile/memory.json');
+      existingMemory = parseProjectMemory(memFile.content);
+    } catch {
+      // Optional memory file
+    }
+  }
   let previousInteractionId: string | undefined;
   let toolResults: Array<{ call_id: string; name: string; result: string }> | undefined;
   const allSources: WebSource[] = [];
@@ -242,6 +270,7 @@ export async function runProotAgentTurn(options: {
       const startedAt = Date.now();
       let resultStr = '';
       let isError = false;
+      let stepScreenshots: BrowserScreenshotInfo[] | undefined;
 
       try {
         switch (call.name) {
@@ -296,10 +325,231 @@ export async function runProotAgentTurn(options: {
           }
           case 'check_preview': {
             const list = await prootListFiles(conn);
+            const hasIndex = list.some(
+              (f) => f.path === 'index.html' || f.path === 'dist/index.html'
+            );
             resultStr = JSON.stringify({
-              ok: list.some((f) => f.path === 'index.html'),
+              ok: hasIndex,
               files: list.map((f) => f.path),
               note: 'Files live inside Ubuntu PRoot on the phone.',
+            });
+            break;
+          }
+          case 'move_file': {
+            const fromPath = typeof args.from === 'string' ? args.from.trim() : '';
+            const toPath = typeof args.to === 'string' ? args.to.trim() : '';
+            if (!fromPath || !toPath) {
+              throw new Error('Both "from" and "to" paths are required.');
+            }
+            const srcFile = await prootReadFile(conn, fromPath);
+            await prootWriteFile(conn, toPath, srcFile.content);
+            await prootDeleteFile(conn, fromPath);
+            callbacks.onFilesChanged();
+            resultStr = JSON.stringify({ ok: true, from: fromPath, to: toPath });
+            break;
+          }
+          case 'file_outline': {
+            const filePath = typeof args.path === 'string' ? args.path : '';
+            const read = await prootReadFile(conn, filePath);
+            const symbols = extractFileOutline(read.path, read.content);
+            resultStr = JSON.stringify({
+              path: read.path,
+              lineCount: read.content.split(/\r?\n/).length,
+              symbols,
+            });
+            break;
+          }
+          case 'read_file_range': {
+            const filePath = typeof args.path === 'string' ? args.path : '';
+            const read = await prootReadFile(conn, filePath);
+            const sliced = sliceFileWithLineNumbers(
+              read.content,
+              typeof args.start_line === 'number' ? args.start_line : 1,
+              typeof args.end_line === 'number' ? args.end_line : 250
+            );
+            resultStr = JSON.stringify({ path: read.path, ...sliced });
+            break;
+          }
+          case 'search_text': {
+            const query = typeof args.query === 'string' ? args.query : '';
+            const list = await prootListFiles(conn);
+            const loaded: Array<{ path: string; content: string }> = [];
+            for (const entry of list.slice(0, 120)) {
+              if (entry.size > 256 * 1024) continue;
+              if (/\.(png|jpe?g|gif|webp|ico|bmp|woff2?|ttf|pdf|zip)$/i.test(entry.path)) continue;
+              try {
+                const file = await prootReadFile(conn, entry.path);
+                loaded.push({ path: file.path, content: file.content });
+              } catch {
+                // skip unreadable binary
+              }
+            }
+            const found = searchTextInFiles(loaded, query, {
+              isRegex: Boolean(args.is_regex),
+              caseSensitive: Boolean(args.case_sensitive),
+              maxHits: typeof args.max_hits === 'number' ? args.max_hits : 50,
+            });
+            resultStr = JSON.stringify(found);
+            break;
+          }
+          case 'apply_edits': {
+            const filePath = typeof args.path === 'string' ? args.path : '';
+            const rawEdits = Array.isArray(args.edits) ? (args.edits as MultiEditOp[]) : [];
+            const current = await prootReadFile(conn, filePath);
+            const applied = applyAtomicEdits(current.content, rawEdits);
+            if (!applied.ok) {
+              isError = true;
+              resultStr = JSON.stringify(applied);
+              break;
+            }
+            await prootWriteFile(conn, filePath, applied.content);
+            const diff = computeLineDiffStats(current.content, applied.content);
+            callbacks.onFilesChanged();
+            resultStr = JSON.stringify({
+              ok: true,
+              path: filePath,
+              appliedCount: applied.appliedCount,
+              added: diff.added,
+              removed: diff.removed,
+            });
+            break;
+          }
+          case 'update_plan': {
+            const planSteps = normalizePlanSteps(args.steps);
+            resultStr = JSON.stringify({ ok: true, steps: planSteps });
+            break;
+          }
+          case 'update_memory': {
+            existingMemory = mergeProjectMemory(existingMemory, args as Partial<ProjectMemory>);
+            await prootWriteFile(
+              conn,
+              '.handsmobile/memory.json',
+              JSON.stringify(existingMemory, null, 2)
+            );
+            callbacks.onFilesChanged();
+            resultStr = JSON.stringify({ ok: true, memory: existingMemory });
+            break;
+          }
+          case 'build_project': {
+            const list = await prootListFiles(conn);
+            const filePaths = list.map((f) => f.path);
+            let pkgJson: string | null = null;
+            if (filePaths.includes('package.json')) {
+              try {
+                pkgJson = (await prootReadFile(conn, 'package.json')).content;
+              } catch {
+                pkgJson = null;
+              }
+            }
+            const plan = resolveLocalBuildPlan({
+              explicitCommand: typeof args.command === 'string' ? args.command : undefined,
+              memoryBuildCommand: existingMemory.buildCommand,
+              filePaths,
+              packageJsonContent: pkgJson,
+            });
+            if (!plan.ok) {
+              isError = true;
+              resultStr = JSON.stringify({ ok: false, error: plan.error });
+              break;
+            }
+            let exec = await prootExec(conn, plan.wrappedCommand);
+            if (exec.exitCode !== 0 && plan.hasPackageJson) {
+              const missingTool = extractMissingCliTool(`${exec.stderr}\n${exec.stdout}`);
+              if (missingTool) {
+                const extraPkg = missingTool === 'tsc' ? 'typescript' : missingTool === 'vite' ? 'vite' : '';
+                const repairCmd = extraPkg
+                  ? `export PATH="$PWD/node_modules/.bin:$PATH" && npm install --no-audit --no-fund && ( [ -x "./node_modules/.bin/${missingTool}" ] || npm install --no-save --no-audit --no-fund ${extraPkg} ) && ${plan.baseCommand}`
+                  : `export PATH="$PWD/node_modules/.bin:$PATH" && npm install --no-audit --no-fund && ${plan.baseCommand}`;
+                exec = await prootExec(conn, repairCmd);
+              }
+            }
+            callbacks.onTerminalEntry({ command: plan.baseCommand, ...exec });
+            callbacks.onFilesChanged();
+            isError = exec.exitCode !== 0;
+            resultStr = JSON.stringify({ ok: exec.exitCode === 0, command: plan.baseCommand, ...exec });
+            break;
+          }
+          case 'check_diagnostics': {
+            const list = await prootListFiles(conn);
+            const filePaths = list.map((f) => f.path);
+            let pkgJson: string | null = null;
+            if (filePaths.includes('package.json')) {
+              try {
+                pkgJson = (await prootReadFile(conn, 'package.json')).content;
+              } catch {
+                pkgJson = null;
+              }
+            }
+            const diagPlan = resolveLocalDiagnosticsPlan({ filePaths, packageJsonContent: pkgJson });
+            const exec = await prootExec(conn, diagPlan.wrappedCommand);
+            callbacks.onTerminalEntry({ command: diagPlan.displayCommand, ...exec });
+            isError = exec.exitCode !== 0;
+            resultStr = JSON.stringify({ ok: exec.exitCode === 0, command: diagPlan.displayCommand, ...exec });
+            break;
+          }
+          case 'inspect_browser': {
+            const inspectReq = normalizeLocalInspectArgs(args);
+            const list = await prootListFiles(conn);
+            const allPaths = list.map((f) => f.path);
+            const hasBuiltDist = allPaths.includes('dist/index.html');
+            const uploadPaths = hasBuiltDist
+              ? allPaths.filter((p) => p.startsWith('dist/')).slice(0, 60)
+              : selectInspectUploadPaths(allPaths, 60);
+            const bundleFiles: Array<{ path: string; content: string }> = [];
+            for (const rawPath of uploadPaths) {
+              try {
+                const file = await prootReadFile(conn, rawPath);
+                let targetPath = rawPath;
+                let content = file.content;
+                if (hasBuiltDist && rawPath.startsWith('dist/')) {
+                  targetPath = rawPath.slice('dist/'.length);
+                  if (targetPath === 'index.html') {
+                    content = content.replace(/(href|src)=["']\/(assets\/[^"']+)["']/gi, '$1="./$2"');
+                  }
+                }
+                bundleFiles.push({ path: targetPath, content });
+              } catch {
+                // skip unreadable file
+              }
+            }
+            const inspectRes = await fetch(resolveApiUrl('/api/inspect-files', backendUrl), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                files: bundleFiles,
+                viewport: inspectReq.viewport,
+                path: inspectReq.path,
+                fullPage: inspectReq.fullPage,
+                actions: inspectReq.actions,
+              }),
+            });
+            const payload = (await inspectRes.json().catch(() => ({}))) as {
+              ok?: boolean;
+              path?: string;
+              durationMs?: number;
+              browserAvailable?: boolean;
+              viewports?: Array<{ screenshotUrl?: string } & Record<string, unknown>>;
+              screenshots?: BrowserScreenshotInfo[];
+              summary?: string;
+              error?: string;
+            };
+            if (!inspectRes.ok) {
+              throw new Error(payload.error || `Browser inspection failed (HTTP ${inspectRes.status}).`);
+            }
+            const resolvedShots = (payload.screenshots ?? []).map((shot) => ({
+              ...shot,
+              url: shot.url.startsWith('/') ? resolveApiUrl(shot.url, backendUrl) : shot.url,
+            }));
+            stepScreenshots = resolvedShots.length > 0 ? resolvedShots : undefined;
+            isError = !payload.browserAvailable;
+            resultStr = JSON.stringify({
+              ok: Boolean(payload.ok),
+              path: payload.path || '/',
+              durationMs: payload.durationMs || 0,
+              browserAvailable: payload.browserAvailable ?? true,
+              summary: payload.summary || 'Browser inspection completed.',
+              error: payload.error,
+              viewports: payload.viewports ?? [],
             });
             break;
           }
@@ -361,6 +611,7 @@ export async function runProotAgentTurn(options: {
         status: isError ? 'error' : 'done',
         result: resultStr.slice(0, 2000),
         durationMs: Date.now() - startedAt,
+        ...(stepScreenshots ? { screenshots: stepScreenshots } : {}),
       });
 
       nextResults.push({

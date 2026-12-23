@@ -1068,6 +1068,7 @@ Available tools (executed directly on the user's phone):
 - build_project / check_diagnostics: run the project build command (e.g. npm run build) or type/syntax diagnostics (tsc --noEmit / python3 compileall).
 - start_service / read_service_logs / stop_service / list_services: run and inspect managed background processes (like dev servers or APIs) directly on the phone.
 - check_preview: verify index.html or dist/index.html exists for offline loopback live preview (web projects only).
+- inspect_browser: inspect the rendered live preview across desktop (1280x800) and mobile (390x844) viewports, capture screenshots, check DOM metrics/overflow/broken images/console errors, and test clicks or inputs.
 - web_search & read_webpage: free web search across DuckDuckGo, MDN, StackOverflow, and GitHub.
 
 Framework & stack selection (choose the genuinely BEST tool for EACH request):

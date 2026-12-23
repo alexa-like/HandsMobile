@@ -1,7 +1,22 @@
 package ai.handsmb;
 
+import android.app.Activity;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Base64;
+import android.view.View;
+import android.webkit.ConsoleMessage;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -33,10 +48,12 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -349,6 +366,98 @@ public class LocalShellPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void inspectBrowser(PluginCall call) {
+        final String projectId = resolveOrDefaultProjectId(call.getString("projectId", ""));
+        final String rawViewport = call.getString("viewport", "both");
+        final String rawPath = call.getString("path", "");
+        final JSArray rawActions = call.getArray("actions");
+        final Context ctx = getContext();
+        final Activity activity = getActivity();
+
+        executor.execute(() -> {
+            long startedAt = System.currentTimeMillis();
+            try {
+                if (activity == null) {
+                    call.reject("Android Activity unavailable for browser inspection.");
+                    return;
+                }
+                File root = ensureProjectDir(ctx, projectId);
+                LocalPreviewServer server = LocalPreviewServer.ensureStarted(root);
+                String safeSub = sanitizePreviewSubPath(rawPath);
+                String targetUrl = safeSub.isEmpty()
+                    ? server.getBaseUrl() + "/"
+                    : server.getBaseUrl() + "/" + safeSub;
+
+                List<String> requestedViewports = new ArrayList<>();
+                if ("desktop".equalsIgnoreCase(rawViewport)) {
+                    requestedViewports.add("desktop");
+                } else if ("mobile".equalsIgnoreCase(rawViewport)) {
+                    requestedViewports.add("mobile");
+                } else {
+                    requestedViewports.add("desktop");
+                    requestedViewports.add("mobile");
+                }
+
+                JSArray viewportsArr = new JSArray();
+                JSArray screenshotsArr = new JSArray();
+                List<String> allIssues = new ArrayList<>();
+
+                for (String vp : requestedViewports) {
+                    int cssW = "mobile".equals(vp) ? 390 : 1280;
+                    int cssH = "mobile".equals(vp) ? 844 : 800;
+                    JSONObject vpResult = runWebViewAudit(ctx, activity, targetUrl, vp, cssW, cssH, rawActions);
+                    viewportsArr.put(vpResult);
+
+                    JSONArray vpIssues = vpResult.optJSONArray("issues");
+                    int issueCount = vpIssues != null ? vpIssues.length() : 0;
+                    if (vpIssues != null) {
+                        for (int i = 0; i < vpIssues.length(); i++) {
+                            allIssues.add(vpIssues.optString(i));
+                        }
+                    }
+                    String shotDataUrl = vpResult.optString("screenshotUrl", "");
+                    if (!shotDataUrl.isEmpty()) {
+                        JSObject shot = new JSObject();
+                        shot.put("viewport", vp);
+                        shot.put("width", cssW);
+                        shot.put("height", cssH);
+                        shot.put("url", shotDataUrl);
+                        shot.put("hasHorizontalOverflow", vpResult.optBoolean("hasHorizontalOverflow", false));
+                        shot.put("issueCount", issueCount);
+                        screenshotsArr.put(shot);
+                    }
+                }
+
+                boolean ok = allIssues.isEmpty();
+                String summary = ok
+                    ? "On-device Chromium check passed on "
+                        + String.join(" & ", requestedViewports)
+                        + " with 0 errors and no horizontal overflow."
+                    : "On-device Chromium check found "
+                        + allIssues.size()
+                        + " issue"
+                        + (allIssues.size() == 1 ? "" : "s")
+                        + ": "
+                        + String.join("; ", allIssues);
+
+                JSObject ret = new JSObject();
+                ret.put("ok", ok);
+                ret.put("projectId", projectId);
+                ret.put("path", safeSub.isEmpty() ? "/" : "/" + safeSub);
+                ret.put("checkedAt", nowIso());
+                ret.put("durationMs", System.currentTimeMillis() - startedAt);
+                ret.put("browserAvailable", true);
+                ret.put("viewports", viewportsArr);
+                ret.put("screenshots", screenshotsArr);
+                ret.put("summary", summary);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "Native browser inspection failed.", e);
+            }
+        });
+    }
+
+    @PluginMethod
     public void captureSnapshot(PluginCall call) {
         final String projectId = resolveOrDefaultProjectId(call.getString("projectId", ""));
         final String label = call.getString("label", "Before agent edit");
@@ -508,7 +617,7 @@ public class LocalShellPlugin extends Plugin {
                 ProcessBuilder pb = new ProcessBuilder(bash.getAbsolutePath(), "-c", command);
                 pb.directory(cwd);
                 pb.environment().clear();
-                pb.environment().putAll(BootstrapInstaller.buildShellEnv(ctx));
+                pb.environment().putAll(buildProjectShellEnv(ctx, workspace, cwd));
                 pb.redirectErrorStream(true);
                 Process proc = pb.start();
 
@@ -641,7 +750,7 @@ public class LocalShellPlugin extends Plugin {
                 ProcessBuilder pb = new ProcessBuilder(bash.getAbsolutePath(), "-c", wrapped);
                 pb.directory(cwd);
                 pb.environment().clear();
-                pb.environment().putAll(BootstrapInstaller.buildShellEnv(ctx));
+                pb.environment().putAll(buildProjectShellEnv(ctx, workspace, cwd));
                 proc = pb.start();
                 runningProcesses.put(runId, proc);
 
@@ -1218,6 +1327,348 @@ public class LocalShellPlugin extends Plugin {
         }
         //noinspection ResultOfMethodCallIgnored
         file.delete();
+    }
+
+    private static Map<String, String> buildProjectShellEnv(Context ctx, File workspace, File cwd) {
+        Map<String, String> env = BootstrapInstaller.buildShellEnv(ctx);
+        String basePath = env.getOrDefault("PATH", BootstrapInstaller.PREFIX_PATH + "/bin:/system/bin:/system/xbin");
+        StringBuilder prefixBins = new StringBuilder();
+        File cwdBin = new File(cwd, "node_modules/.bin");
+        prefixBins.append(cwdBin.getAbsolutePath()).append(':');
+        if (!cwd.equals(workspace)) {
+            File wsBin = new File(workspace, "node_modules/.bin");
+            prefixBins.append(wsBin.getAbsolutePath()).append(':');
+        }
+        env.put("PATH", prefixBins.toString() + basePath);
+        return env;
+    }
+
+    private static String sanitizePreviewSubPath(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || "/".equals(trimmed)) return "";
+        if (trimmed.startsWith("//") || trimmed.matches("^[a-zA-Z][a-zA-Z0-9+.-]*:.*")) {
+            return "";
+        }
+        while (trimmed.startsWith("/")) {
+            trimmed = trimmed.substring(1);
+        }
+        if (trimmed.contains("..") || trimmed.contains("\\") || trimmed.contains("\r") || trimmed.contains("\n")) {
+            return "";
+        }
+        return trimmed.length() > 200 ? trimmed.substring(0, 200) : trimmed;
+    }
+
+    private JSONObject runWebViewAudit(
+        Context ctx,
+        Activity activity,
+        String targetUrl,
+        String viewportName,
+        int cssW,
+        int cssH,
+        JSArray rawActions
+    ) throws Exception {
+        final float density = Math.max(1.0f, ctx.getResources().getDisplayMetrics().density);
+        final int physW = Math.max(cssW, Math.round(cssW * density));
+        final int physH = Math.max(cssH, Math.round(cssH * density));
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final List<String> consoleErrors = Collections.synchronizedList(new ArrayList<>());
+        final List<String> consoleWarnings = Collections.synchronizedList(new ArrayList<>());
+        final List<String> failedRequests = Collections.synchronizedList(new ArrayList<>());
+        final CountDownLatch loadLatch = new CountDownLatch(1);
+        final AtomicReference<WebView> webViewRef = new AtomicReference<>();
+
+        activity.runOnUiThread(() -> {
+            WebView wv = new WebView(ctx);
+            wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+            WebSettings settings = wv.getSettings();
+            settings.setJavaScriptEnabled(true);
+            settings.setDomStorageEnabled(true);
+            settings.setUseWideViewPort(true);
+            settings.setLoadWithOverviewMode(false);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            }
+            wv.measure(
+                View.MeasureSpec.makeMeasureSpec(physW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(physH, View.MeasureSpec.EXACTLY)
+            );
+            wv.layout(0, 0, physW, physH);
+
+            wv.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onConsoleMessage(ConsoleMessage cm) {
+                    if (cm != null && cm.message() != null) {
+                        if (cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                            consoleErrors.add(cm.message());
+                        } else if (cm.messageLevel() == ConsoleMessage.MessageLevel.WARNING) {
+                            consoleWarnings.add(cm.message());
+                        }
+                    }
+                    return true;
+                }
+            });
+
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    mainHandler.postDelayed(loadLatch::countDown, 550);
+                }
+
+                @Override
+                public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+                    if (req != null && req.getUrl() != null && err != null) {
+                        failedRequests.add(req.getUrl().toString() + " (" + err.getDescription() + ")");
+                    }
+                }
+
+                @Override
+                public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse resp) {
+                    if (req != null && req.getUrl() != null && resp != null && resp.getStatusCode() >= 400) {
+                        failedRequests.add("HTTP " + resp.getStatusCode() + " " + req.getUrl().toString());
+                    }
+                }
+            });
+
+            webViewRef.set(wv);
+            wv.loadUrl(targetUrl);
+        });
+
+        try {
+            loadLatch.await(15, TimeUnit.SECONDS);
+
+            JSONArray actionLog = new JSONArray();
+            if (rawActions != null) {
+                int count = Math.min(6, rawActions.length());
+                for (int i = 0; i < count; i++) {
+                    JSONObject act = rawActions.optJSONObject(i);
+                    if (act == null) continue;
+                    String type = act.optString("type", "");
+                    if ("wait".equals(type)) {
+                        int ms = Math.max(50, Math.min(3000, act.optInt("ms", 300)));
+                        Thread.sleep(ms);
+                        JSONObject entry = new JSONObject();
+                        entry.put("action", "wait " + ms + "ms");
+                        entry.put("ok", true);
+                        entry.put("detail", "waited");
+                        actionLog.put(entry);
+                    } else if ("click".equals(type)) {
+                        String sel = act.optString("selector", "");
+                        String txt = act.optString("text", "");
+                        String script = "(function(){"
+                            + "const sel=" + JSONObject.quote(sel) + ";"
+                            + "const txt=" + JSONObject.quote(txt.toLowerCase(Locale.US)) + ";"
+                            + "let t=sel?document.querySelector(sel):null;"
+                            + "if(!t&&txt){t=Array.from(document.querySelectorAll('button,a,[role=\"button\"]')).find(el=>(el.textContent||el.getAttribute('aria-label')||'').toLowerCase().includes(txt))||null;}"
+                            + "if(!t)return JSON.stringify({ok:false,detail:'Element not found'});"
+                            + "t.click();"
+                            + "return JSON.stringify({ok:true,detail:'Clicked '+t.tagName.toLowerCase()});"
+                            + "})()";
+                        String evalOut = evalWebViewJs(activity, webViewRef.get(), script);
+                        JSONObject parsed = parseEvalJsonObject(evalOut);
+                        JSONObject entry = new JSONObject();
+                        entry.put("action", ("click " + (!sel.isEmpty() ? sel : txt)).trim());
+                        entry.put("ok", parsed != null && parsed.optBoolean("ok", false));
+                        entry.put("detail", parsed != null ? parsed.optString("detail", "") : "executed");
+                        actionLog.put(entry);
+                        Thread.sleep(200);
+                    } else if ("fill".equals(type) && !act.optString("selector", "").isEmpty()) {
+                        String sel = act.optString("selector", "");
+                        String val = act.optString("text", "");
+                        String script = "(function(){"
+                            + "const el=document.querySelector(" + JSONObject.quote(sel) + ");"
+                            + "if(!el)return JSON.stringify({ok:false,detail:'Input not found'});"
+                            + "const v=" + JSONObject.quote(val) + ";"
+                            + "el.focus();"
+                            + "const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;"
+                            + "const setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;"
+                            + "if(setter)setter.call(el,v);else el.value=v;"
+                            + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                            + "el.dispatchEvent(new Event('change',{bubbles:true}));"
+                            + "return JSON.stringify({ok:true,detail:'Filled '+el.tagName.toLowerCase()});"
+                            + "})()";
+                        String evalOut = evalWebViewJs(activity, webViewRef.get(), script);
+                        JSONObject parsed = parseEvalJsonObject(evalOut);
+                        JSONObject entry = new JSONObject();
+                        entry.put("action", "fill " + sel);
+                        entry.put("ok", parsed != null && parsed.optBoolean("ok", false));
+                        entry.put("detail", parsed != null ? parsed.optString("detail", "") : "executed");
+                        actionLog.put(entry);
+                        Thread.sleep(150);
+                    }
+                }
+            }
+
+            String domAuditJs = "(function(){"
+                + "const vw=window.innerWidth;"
+                + "const sw=document.documentElement?document.documentElement.scrollWidth:document.body.scrollWidth;"
+                + "const sh=document.documentElement?document.documentElement.scrollHeight:document.body.scrollHeight;"
+                + "const text=(document.body?.innerText||'').replace(/\\s+/g,' ').trim();"
+                + "const headings=Array.from(document.querySelectorAll('h1,h2,h3')).map(e=>(e.textContent||'').replace(/\\s+/g,' ').trim()).filter(Boolean).slice(0,12);"
+                + "const interactiveElements=Array.from(document.querySelectorAll('button,a[href],input,select,textarea')).slice(0,24).map(e=>({tag:e.tagName.toLowerCase(),label:(e.getAttribute('aria-label')||e.textContent||e.getAttribute('placeholder')||e.getAttribute('name')||'').replace(/\\s+/g,' ').trim().slice(0,60),disabled:Boolean(e.disabled)}));"
+                + "const missingLabelsCount=Array.from(document.querySelectorAll('button,input,select,textarea')).filter(e=>{const l=(e.getAttribute('aria-label')||e.textContent||e.getAttribute('placeholder')||e.getAttribute('title')||'').trim();return !l&&e.getAttribute('type')!=='hidden';}).length;"
+                + "const brokenImages=Array.from(document.querySelectorAll('img')).filter(i=>i.complete&&i.naturalWidth===0).map(i=>(i.getAttribute('src')||'img').slice(0,100)).slice(0,8);"
+                + "const overflowingElements=[];"
+                + "if(sw>vw+2){for(const e of Array.from(document.querySelectorAll('body *')).slice(0,400)){const r=e.getBoundingClientRect();if(r.width>0&&r.right>vw+2){overflowingElements.push(e.tagName.toLowerCase()+(e.id?'#'+e.id:''));if(overflowingElements.length>=6)break;}}}"
+                + "const bs=document.body?getComputedStyle(document.body):null;"
+                + "const rootEl=document.getElementById('root')||document.getElementById('app');"
+                + "const rootEmpty=Boolean(rootEl&&rootEl.innerHTML.trim()===''&&text.length===0);"
+                + "return JSON.stringify({title:document.title||'',visibleText:text.slice(0,900),headings,interactiveElements,scrollWidth:Math.round(sw),innerWidth:Math.round(vw),scrollHeight:Math.round(sh),hasHorizontalOverflow:sw>vw+2,overflowingElements,brokenImages,missingLabelsCount,rootEmpty,bodyBg:bs?bs.backgroundColor:'',bodyColor:bs?bs.color:''});"
+                + "})()";
+
+            String auditRaw = evalWebViewJs(activity, webViewRef.get(), domAuditJs);
+            JSONObject dom = parseEvalJsonObject(auditRaw);
+            if (dom == null) {
+                dom = new JSONObject();
+            }
+
+            String shotDataUrl = captureWebViewBitmapDataUrl(activity, webViewRef.get(), physW, physH, cssW, cssH);
+
+            boolean rootEmpty = dom.optBoolean("rootEmpty", false);
+            String visibleText = dom.optString("visibleText", "");
+            boolean overflow = dom.optBoolean("hasHorizontalOverflow", false);
+            int scrollW = dom.optInt("scrollWidth", cssW);
+            int innerW = dom.optInt("innerWidth", cssW);
+            JSONArray brokenImgs = dom.optJSONArray("brokenImages");
+
+            JSONArray issues = new JSONArray();
+            if (rootEmpty || visibleText.trim().isEmpty()) {
+                issues.put(viewportName + ": page rendered blank/empty");
+            }
+            if (overflow) {
+                issues.put(viewportName + ": horizontal overflow (" + scrollW + "px > " + innerW + "px)");
+            }
+            if (brokenImgs != null && brokenImgs.length() > 0) {
+                issues.put(viewportName + ": " + brokenImgs.length() + " broken image(s)");
+            }
+            if (!consoleErrors.isEmpty()) {
+                issues.put(viewportName + ": " + consoleErrors.size() + " console error(s)");
+            }
+            if (!failedRequests.isEmpty()) {
+                issues.put(viewportName + ": " + failedRequests.size() + " failed network request(s)");
+            }
+
+            JSONObject out = new JSONObject();
+            out.put("viewport", viewportName);
+            out.put("width", cssW);
+            out.put("height", cssH);
+            out.put("title", dom.optString("title", ""));
+            out.put("visibleText", visibleText);
+            out.put("headings", dom.optJSONArray("headings") != null ? dom.optJSONArray("headings") : new JSONArray());
+            out.put(
+                "interactiveElements",
+                dom.optJSONArray("interactiveElements") != null ? dom.optJSONArray("interactiveElements") : new JSONArray()
+            );
+            out.put("scrollWidth", scrollW);
+            out.put("innerWidth", innerW);
+            out.put("scrollHeight", dom.optInt("scrollHeight", cssH));
+            out.put("hasHorizontalOverflow", overflow);
+            out.put(
+                "overflowingElements",
+                dom.optJSONArray("overflowingElements") != null ? dom.optJSONArray("overflowingElements") : new JSONArray()
+            );
+            out.put("brokenImages", brokenImgs != null ? brokenImgs : new JSONArray());
+            out.put("missingLabelsCount", dom.optInt("missingLabelsCount", 0));
+            out.put("rootEmpty", rootEmpty);
+            out.put("bodyBg", dom.optString("bodyBg", ""));
+            out.put("bodyColor", dom.optString("bodyColor", ""));
+            out.put("consoleErrors", new JSONArray(consoleErrors));
+            out.put("consoleWarnings", new JSONArray(consoleWarnings));
+            out.put("failedRequests", new JSONArray(failedRequests));
+            if (!shotDataUrl.isEmpty()) {
+                out.put("screenshotUrl", shotDataUrl);
+            }
+            out.put("actionLog", actionLog);
+            out.put("issues", issues);
+            return out;
+        } finally {
+            WebView wv = webViewRef.getAndSet(null);
+            if (wv != null) {
+                activity.runOnUiThread(() -> {
+                    try {
+                        wv.stopLoading();
+                        wv.destroy();
+                    } catch (Throwable ignored) {}
+                });
+            }
+        }
+    }
+
+    private String evalWebViewJs(Activity activity, WebView wv, String script) {
+        if (wv == null) return "";
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<String> ref = new AtomicReference<>("");
+        activity.runOnUiThread(() -> {
+            try {
+                wv.evaluateJavascript(script, val -> {
+                    ref.set(val != null ? val : "");
+                    latch.countDown();
+                });
+            } catch (Throwable e) {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(6, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {}
+        return ref.get();
+    }
+
+    private static JSONObject parseEvalJsonObject(String raw) {
+        if (raw == null || raw.trim().isEmpty() || "null".equals(raw.trim())) {
+            return null;
+        }
+        String s = raw.trim();
+        try {
+            if (s.startsWith("\"") && s.endsWith("\"")) {
+                // Unquote JSON string returned by WebView.evaluateJavascript
+                JSONArray wrapper = new JSONArray("[" + s + "]");
+                s = wrapper.getString(0);
+            }
+            return new JSONObject(s);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private String captureWebViewBitmapDataUrl(
+        Activity activity,
+        WebView wv,
+        int physW,
+        int physH,
+        int cssW,
+        int cssH
+    ) {
+        if (wv == null || physW <= 0 || physH <= 0) return "";
+        final int targetW = Math.min(cssW, 960);
+        final int targetH = Math.max(1, Math.round(targetW * ((float) cssH / Math.max(1, cssW))));
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<String> resultRef = new AtomicReference<>("");
+
+        activity.runOnUiThread(() -> {
+            Bitmap bmp = null;
+            try {
+                bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bmp);
+                canvas.scale((float) targetW / physW, (float) targetH / physH);
+                wv.draw(canvas);
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                bmp.compress(Bitmap.CompressFormat.PNG, 90, baos);
+                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                resultRef.set("data:image/png;base64," + b64);
+            } catch (Throwable ignored) {
+                resultRef.set("");
+            } finally {
+                if (bmp != null && !bmp.isRecycled()) {
+                    bmp.recycle();
+                }
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(6, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {}
+        return resultRef.get();
     }
 
     @Override
