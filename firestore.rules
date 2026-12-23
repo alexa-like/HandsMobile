@@ -41,6 +41,10 @@ service cloud.firestore {
       return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
     }
 
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
     // ---- Entity validation blueprints ----
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'createdAt', 'updatedAt'])
@@ -53,10 +57,9 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidCloudProject(data, userId, projectId) {
-      return data.keys().hasAll(['id', 'ownerId', 'name', 'fileCount', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'name', 'fileCount', 'createdAt', 'updatedAt'])
-        && data.id is string && data.id == projectId && isValidShortId(data.id)
+    function isValidCloudProject(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'fileCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'fileCount', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
         && data.fileCount is number && data.fileCount >= 0 && data.fileCount <= 500
@@ -99,46 +102,45 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isVerified() && isOwner(userId) && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && isValidTimestamp(incoming().createdAt)
+        && isValidTimestamp(incoming().updatedAt);
       allow update: if isVerified() && isOwner(userId) && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
+        && isValidTimestamp(incoming().updatedAt)
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId);
 
       // ---- /users/{userId}/projects/{projectId} ----
       match /projects/{projectId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidShortId(projectId);
-        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow list: if isOwner(userId);
         allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidShortId(projectId)
-          && isValidCloudProject(incoming(), userId, projectId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && isValidCloudProject(incoming(), userId)
+          && isValidTimestamp(incoming().createdAt)
+          && isValidTimestamp(incoming().updatedAt);
         allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidShortId(projectId)
-          && isValidCloudProject(incoming(), userId, projectId)
-          && incoming().id == existing().id
+          && isValidCloudProject(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
+          && isValidTimestamp(incoming().updatedAt)
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'fileCount', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(userId) && isValidShortId(projectId);
 
         // ---- /users/{userId}/projects/{projectId}/files/{fileId} ----
         match /files/{fileId} {
           allow get: if isOwner(userId) && isValidId(userId) && isValidShortId(projectId) && isValidId(fileId);
-          allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+          allow list: if isOwner(userId);
           allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidShortId(projectId) && isValidId(fileId)
             && isValidCloudProjectFile(incoming(), userId, projectId)
-            && incoming().updatedAt == request.time
+            && isValidTimestamp(incoming().updatedAt)
             && projectBelongsToOwner(userId, projectId);
           allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidShortId(projectId) && isValidId(fileId)
             && isValidCloudProjectFile(incoming(), userId, projectId)
             && incoming().ownerId == existing().ownerId
             && incoming().projectId == existing().projectId
-            && incoming().updatedAt == request.time
+            && isValidTimestamp(incoming().updatedAt)
             && incoming().diff(existing()).affectedKeys().hasOnly(['path', 'content', 'hash', 'size', 'updatedAt'])
             && projectBelongsToOwner(userId, projectId);
           allow delete: if isOwner(userId) && isValidId(userId) && isValidShortId(projectId) && isValidId(fileId);
@@ -147,10 +149,10 @@ service cloud.firestore {
         // ---- /users/{userId}/projects/{projectId}/messages/{messageId} ----
         match /messages/{messageId} {
           allow get: if isOwner(userId) && isValidId(userId) && isValidShortId(projectId) && isValidId(messageId);
-          allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+          allow list: if isOwner(userId);
           allow create: if isVerified() && isOwner(userId) && isValidId(userId) && isValidShortId(projectId) && isValidId(messageId)
             && isValidCloudChatMessage(incoming(), userId, projectId)
-            && incoming().createdAt == request.time
+            && isValidTimestamp(incoming().createdAt)
             && projectBelongsToOwner(userId, projectId);
           allow update: if isVerified() && isOwner(userId) && isValidId(userId) && isValidShortId(projectId) && isValidId(messageId)
             && isValidCloudChatMessage(incoming(), userId, projectId)

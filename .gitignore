@@ -6,3 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Android & Firebase emulator debug logs
+*-debug.log
+.gradle/
+app/build/
+build/
+*.jks
+release.keystore
