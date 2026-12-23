@@ -28,11 +28,15 @@ object AgentTimer {
             "edit_file" -> "Applying code edits..."
             "read_file" -> "Inspecting files..."
             "list_files" -> "Scanning workspace..."
+            "search_files" -> "Searching project files..."
             "delete_file" -> "Removing file..."
             "move_file" -> "Moving file..."
             "update_plan" -> "Updating execution plan..."
             "run_command" -> "Running shell command..."
             "web_search", "read_webpage" -> "Researching docs..."
+            "save_memory" -> "Saving to agent memory..."
+            "verify_workspace" -> "Verifying workspace & syntax..."
+            "batch" -> "Executing batch steps..."
             else -> "Running ${active.name}..."
         }
     }

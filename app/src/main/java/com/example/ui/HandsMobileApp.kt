@@ -169,6 +169,12 @@ fun HandsMobileApp(
                         onUndoSnapshot = viewModel::undoSnapshot,
                         onOpenFile = { viewModel.openFile(it, switchToCode = true) },
                         availableSnapshotIds = availableSnapshots,
+                        isAiConfigured = state.appSettings.isAiConfigured,
+                        activeProviderLabel = state.appSettings.aiProvider.shortLabel,
+                        onOpenAiSettings = { viewModel.setSettingsModalVisible(true) },
+                        brainMemory = state.agentMemory,
+                        onDeleteMemory = viewModel::deleteAgentMemory,
+                        onClearMemory = viewModel::clearAgentMemory,
                         modifier = Modifier.weight(0.45f).fillMaxHeight(),
                     )
                     VerticalDivider(color = HandsColors.BorderHairline)
@@ -231,6 +237,12 @@ fun HandsMobileApp(
                             onUndoSnapshot = viewModel::undoSnapshot,
                             onOpenFile = { viewModel.openFile(it, switchToCode = true) },
                             availableSnapshotIds = availableSnapshots,
+                            isAiConfigured = state.appSettings.isAiConfigured,
+                            activeProviderLabel = state.appSettings.aiProvider.shortLabel,
+                            onOpenAiSettings = { viewModel.setSettingsModalVisible(true) },
+                            brainMemory = state.agentMemory,
+                            onDeleteMemory = viewModel::deleteAgentMemory,
+                            onClearMemory = viewModel::clearAgentMemory,
                         )
                         MobilePane.FILES -> FileSidebar(
                             files = state.files,
@@ -317,8 +329,14 @@ fun HandsMobileApp(
             updateError = state.updateError,
             backendProbeStatus = state.backendProbeStatus,
             backendProbing = state.backendProbing,
+            aiTestStatus = state.aiTestStatus,
+            aiTestSuccess = state.aiTestSuccess,
+            aiTesting = state.aiTesting,
             prootConnection = state.prootConnection,
             onUpdateSettings = viewModel::updateSettings,
+            onSaveAiProvider = viewModel::saveAiProviderSettings,
+            onClearCloudflareKey = viewModel::clearCloudflareApiKey,
+            onTestCloudflare = viewModel::testCloudflareConnection,
             onCheckUpdates = { viewModel.checkForUpdates(silent = false) },
             onTestBackend = viewModel::testBackendUrl,
             onOpenProotModal = {

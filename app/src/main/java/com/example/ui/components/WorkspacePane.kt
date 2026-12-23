@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Refresh
@@ -313,7 +314,11 @@ private fun PreviewTab(
                     .fillMaxWidth()
             }
 
-            if (projectId.isNotBlank()) {
+            val hasEntry = remember(projectId, previewVersion) {
+                workspace.hasPreviewEntry(projectId)
+            }
+
+            if (projectId.isNotBlank() && hasEntry) {
                 AndroidView(
                     modifier = frameModifier.background(Color.White),
                     factory = { ctx ->
@@ -373,6 +378,33 @@ private fun PreviewTab(
                         }
                     },
                 )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Code,
+                        contentDescription = null,
+                        tint = HandsColors.InkPlaceholder,
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "No preview yet",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = HandsColors.InkSecondary,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Ask the AI agent to build something or create an index.html file in Files.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HandsColors.InkMuted,
+                    )
+                }
             }
         }
     }

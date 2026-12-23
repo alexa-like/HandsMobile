@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -12,21 +14,32 @@ android {
         applicationId = "com.handsmobile.alexstudiohq"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    val releaseStoreFilePath = providers.gradleProperty("RELEASE_STORE_FILE").orNull
-        ?: System.getenv("RELEASE_STORE_FILE")
-    val releaseStorePassword = providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
-        ?: System.getenv("RELEASE_STORE_PASSWORD")
-    val releaseKeyAlias = providers.gradleProperty("RELEASE_KEY_ALIAS").orNull
-        ?: System.getenv("RELEASE_KEY_ALIAS")
-    val releaseKeyPassword = providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
-        ?: System.getenv("RELEASE_KEY_PASSWORD")
-    val releaseStoreFile = releaseStoreFilePath?.takeIf { it.isNotBlank() }?.let { file(it) }
+    val dotEnv = Properties().apply {
+        val envFile = rootProject.file(".env")
+        if (envFile.exists()) envFile.inputStream().use { load(it) }
+    }
+    fun readSigningProp(name: String): String? =
+        (providers.gradleProperty(name).orNull
+            ?: System.getenv(name)
+            ?: dotEnv.getProperty(name))
+            ?.trim()
+            ?.removeSurrounding("\"")
+            ?.removeSurrounding("'")
+
+    val releaseStoreFilePath = readSigningProp("RELEASE_STORE_FILE")
+    val releaseStorePassword = readSigningProp("RELEASE_STORE_PASSWORD")
+    val releaseKeyAlias = readSigningProp("RELEASE_KEY_ALIAS")
+    val releaseKeyPassword = readSigningProp("RELEASE_KEY_PASSWORD")
+    val releaseStoreFile = releaseStoreFilePath?.takeIf { it.isNotBlank() }?.let { path ->
+        val appRelative = file(path)
+        if (appRelative.exists()) appRelative else rootProject.file(path)
+    }
     val hasReleaseSigning = releaseStoreFile != null &&
         releaseStoreFile.exists() &&
         !releaseStorePassword.isNullOrBlank() &&
@@ -55,7 +68,8 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -78,9 +92,22 @@ android {
         buildConfig = true
     }
 
+    bundle {
+        language { enableSplit = true }
+        density { enableSplit = true }
+        abi { enableSplit = true }
+    }
+
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "DebugProbesKt.bin",
+                "**/*.proto",
+            )
         }
     }
 }
@@ -94,14 +121,12 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.05.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
+    // Removed unused androidx.compose.ui:ui-tooling-preview (no @Preview composables)
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation(platform("com.google.firebase:firebase-bom:34.12.0"))
-    implementation("com.google.firebase:firebase-ai")
-    implementation("com.google.firebase:firebase-appcheck-recaptcha:19.2.0")
-    implementation("com.google.firebase:firebase-appcheck-debug")
+    // Removed unused firebase-ai and firebase-appcheck-* dependencies (no Gemini / App Check calls)
     implementation("com.google.firebase:firebase-firestore")
     implementation("com.google.firebase:firebase-auth")
 

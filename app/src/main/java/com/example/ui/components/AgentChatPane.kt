@@ -39,10 +39,13 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Undo
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,6 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AgentFileChange
+import com.example.data.AgentMemoryEntry
 import com.example.data.AgentPlanItem
 import com.example.data.AgentTimer
 import com.example.data.AgentToolStep
@@ -115,9 +119,16 @@ fun AgentChatPane(
     onUndoSnapshot: (String, String) -> Unit,
     onOpenFile: (String) -> Unit,
     availableSnapshotIds: Set<String>,
+    isAiConfigured: Boolean = true,
+    activeProviderLabel: String = "Cloudflare Workers AI",
+    onOpenAiSettings: () -> Unit = {},
+    brainMemory: List<AgentMemoryEntry> = emptyList(),
+    onDeleteMemory: (String) -> Unit = {},
+    onClearMemory: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var input by remember { mutableStateOf("") }
+    var showBrainMemoryDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size, agentRunning, liveSteps.size) {
@@ -142,6 +153,46 @@ fun AgentChatPane(
         modifier = modifier.fillMaxSize(),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
+            if (!isAiConfigured) {
+                Surface(
+                    color = HandsColors.WarningSoft,
+                    border = BorderStroke(1.dp, HandsColors.WarningBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onOpenAiSettings() }
+                        .testTag("configure_ai_banner"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = null,
+                            tint = HandsColors.WarningDark,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Add your $activeProviderLabel API key to start building.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = HandsColors.WarningDark,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = onOpenAiSettings,
+                            modifier = Modifier.testTag("configure_ai_banner_button"),
+                        ) {
+                            Text("Configure", color = HandsColors.WarningDeep, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
             // Controls toolbar
             Row(
                 modifier = Modifier
@@ -218,6 +269,40 @@ fun AgentChatPane(
                                 text = if (fullAuto) "Full auto" else "Ask risky",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (fullAuto) HandsColors.WarningDark else HandsColors.InkSecondary,
+                            )
+                        }
+                    }
+
+                    // Brain Memory inspector pill
+                    val hasMemory = brainMemory.isNotEmpty()
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (hasMemory) HandsColors.AccentSoft else HandsColors.SurfaceSubtle,
+                        border = BorderStroke(
+                            1.dp,
+                            if (hasMemory) HandsColors.AccentBorderStrong else Color.Transparent,
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showBrainMemoryDialog = true }
+                            .testTag("brain_memory_button"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Psychology,
+                                contentDescription = "Agent brain memory",
+                                tint = if (hasMemory) HandsColors.AccentDark else HandsColors.InkSecondary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = if (hasMemory) "Brain · ${brainMemory.size}" else "Brain",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (hasMemory) HandsColors.AccentDark else HandsColors.InkSecondary,
                             )
                         }
                     }
@@ -502,6 +587,90 @@ fun AgentChatPane(
                 }
             }
         }
+    }
+
+    if (showBrainMemoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showBrainMemoryDialog = false },
+            title = {
+                Text("Agent Brain Memory", style = MaterialTheme.typography.titleMedium)
+            },
+            text = {
+                if (brainMemory.isEmpty()) {
+                    Text(
+                        text = "The autonomous brain automatically saves architectural decisions, build summaries, and project preferences here across turns so it remembers context even as long conversations compact.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = HandsColors.InkSecondary,
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp),
+                    ) {
+                        items(brainMemory, key = { it.key }) { mem ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = HandsColors.Canvas,
+                                border = BorderStroke(1.dp, HandsColors.BorderHairline),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 10.dp, top = 8.dp, bottom = 8.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${mem.category.uppercase()} · ${mem.key}",
+                                            fontFamily = MonoFontFamily,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = HandsColors.AccentDark,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = mem.note,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = HandsColors.Ink,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteMemory(mem.key) },
+                                        modifier = Modifier.testTag("delete_memory_${mem.key}"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.DeleteOutline,
+                                            contentDescription = "Forget ${mem.key}",
+                                            tint = HandsColors.InkMuted,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBrainMemoryDialog = false }) {
+                    Text("Close")
+                }
+            },
+            dismissButton = {
+                if (brainMemory.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            onClearMemory()
+                            showBrainMemoryDialog = false
+                        },
+                        modifier = Modifier.testTag("clear_brain_memory_button"),
+                    ) {
+                        Text("Clear all", color = HandsColors.Error)
+                    }
+                }
+            },
+        )
     }
 }
 

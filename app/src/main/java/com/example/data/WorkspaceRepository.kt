@@ -22,6 +22,12 @@ data class CommandExecutionResult(
     val exitCode: Int,
 )
 
+data class WorkspaceSearchHit(
+    val path: String,
+    val lineNumber: Int?,
+    val preview: String,
+)
+
 class WorkspaceRepository(private val context: Context) {
 
     private val workspacesRoot = File(context.filesDir, "handsmobile-workspaces").apply { mkdirs() }
@@ -82,8 +88,8 @@ class WorkspaceRepository(private val context: Context) {
     suspend fun listProjects(): List<ProjectSummary> = withContext(Dispatchers.IO) {
         val projects = readProjectMetaList()
         if (projects.isEmpty()) {
-            val starter = createStarterProject()
-            return@withContext listOf(starter)
+            val defaultProject = createEmptyDefaultProject()
+            return@withContext listOf(defaultProject)
         }
         projects.map { p ->
             val dir = getWorkspaceDir(p.id)
@@ -131,99 +137,21 @@ class WorkspaceRepository(private val context: Context) {
         metaFile.writeText(arr.toString(), Charsets.UTF_8)
     }
 
-    private fun createStarterProject(): ProjectSummary {
-        val id = "welcome-app"
-        val dir = getWorkspaceDir(id).apply { mkdirs() }
-        val indexHtml = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HandsMobile Starter</title>
-  <link rel="stylesheet" href="style.css" />
-</head>
-<body>
-  <main class="card">
-    <span class="badge">Live Preview Ready</span>
-    <h1>Welcome to HandsMobile</h1>
-    <p>Ask the AI agent to build anything — web apps, calculators, trackers, games, or landing pages — and watch changes render live right here.</p>
-    <div class="counter">
-      <button id="dec" type="button">-</button>
-      <span id="count">0</span>
-      <button id="inc" type="button">+</button>
-    </div>
-  </main>
-  <script src="app.js"></script>
-</body>
-</html>
-"""
-        val styleCss = """* { box-sizing: border-box; margin: 0; padding: 0; }
-body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background: #f6f7f9;
-  color: #0f172a;
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.card {
-  max-width: 420px;
-  width: 100%;
-  background: #ffffff;
-  border: 1px solid #e2e6ec;
-  border-radius: 16px;
-  padding: 28px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
-  text-align: center;
-}
-.badge {
-  display: inline-block;
-  font-size: 11px;
-  font-weight: 600;
-  color: #1d4ed8;
-  background: #eff6ff;
-  border: 1px solid #dbeafe;
-  padding: 4px 10px;
-  border-radius: 999px;
-  margin-bottom: 14px;
-}
-h1 { font-size: 22px; margin-bottom: 10px; }
-p { font-size: 14px; line-height: 1.55; color: #475569; margin-bottom: 22px; }
-.counter { display: flex; align-items: center; justify-content: center; gap: 18px; }
-button {
-  width: 44px; height: 44px;
-  border-radius: 10px;
-  border: 1px solid #cbd2dc;
-  background: #1d4ed8;
-  color: #ffffff;
-  font-size: 20px;
-  font-weight: 600;
-  cursor: pointer;
-}
-button:active { background: #1e40af; transform: scale(0.97); }
-#count { font-size: 26px; font-weight: 700; min-width: 42px; font-variant-numeric: tabular-nums; }
-"""
-        val appJs = """let count = 0;
-const countEl = document.getElementById('count');
-document.getElementById('inc').addEventListener('click', () => {
-  count += 1;
-  countEl.textContent = String(count);
-});
-document.getElementById('dec').addEventListener('click', () => {
-  count -= 1;
-  countEl.textContent = String(count);
-});
-"""
-        writeTextSync(dir, "index.html", indexHtml)
-        writeTextSync(dir, "style.css", styleCss)
-        writeTextSync(dir, "app.js", appJs)
-
+    private fun createEmptyDefaultProject(): ProjectSummary {
+        val id = "workspace-default"
+        getWorkspaceDir(id).apply { mkdirs() }
         val now = isoNow()
-        val project = ProjectSummary(id, "Starter App", now, now, 3)
+        val project = ProjectSummary(id, "Workspace", now, now, 0)
         saveProjectMetaList(listOf(project))
         return project
+    }
+
+    fun hasPreviewEntry(projectId: String): Boolean {
+        if (projectId.isBlank()) return false
+        return runCatching {
+            val dir = getWorkspaceDir(projectId)
+            File(dir, "index.html").isFile
+        }.getOrDefault(false)
     }
 
     suspend fun createProject(name: String, preferredId: String? = null): ProjectSummary =
@@ -231,29 +159,6 @@ document.getElementById('dec').addEventListener('click', () => {
             val cleanName = name.trim().ifEmpty { "New Project" }.take(60)
             val id = preferredId?.takeIf { isValidProjectId(it) } ?: slugifyProjectName(cleanName)
             val dir = getWorkspaceDir(id).apply { mkdirs() }
-            if (listFilesSync(dir).isEmpty() && preferredId == null) {
-                writeTextSync(
-                    dir,
-                    "index.html",
-                    """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>$cleanName</title>
-  <style>
-    body { font-family: system-ui, sans-serif; background: #f6f7f9; color: #0f172a; padding: 32px; }
-    h1 { color: #1d4ed8; }
-  </style>
-</head>
-<body>
-  <h1>$cleanName</h1>
-  <p>Describe what you want the HandsMobile agent to build.</p>
-</body>
-</html>
-""",
-                )
-            }
             val list = readProjectMetaList()
             val now = isoNow()
             val existingIdx = list.indexOfFirst { it.id == id }
@@ -330,6 +235,32 @@ document.getElementById('dec').addEventListener('click', () => {
         require(target.exists() && target.isFile) { "File not found: $relPath" }
         require(target.length() <= maxFileBytes) { "File is too large to read (${target.length()} bytes)." }
         target.readText(Charsets.UTF_8)
+    }
+
+    suspend fun readFileWithLineNumbers(
+        projectId: String,
+        relPath: String,
+        startLine: Int? = null,
+        endLine: Int? = null,
+        maxChars: Int = 48_000,
+    ): String = withContext(Dispatchers.IO) {
+        val text = readFile(projectId, relPath)
+        val lines = text.lines()
+        val total = lines.size
+        val start = (startLine ?: 1).coerceIn(1, total.coerceAtLeast(1))
+        val end = (endLine ?: total).coerceIn(start, total.coerceAtLeast(start))
+        val sb = StringBuilder()
+        sb.append("File: $relPath (lines $start-$end of $total)\n")
+        for (lineNo in start..end) {
+            val lineText = lines[lineNo - 1]
+            val entry = "$lineNo | $lineText\n"
+            if (sb.length + entry.length > maxChars) {
+                sb.append("...[truncated at line $lineNo of $total]")
+                break
+            }
+            sb.append(entry)
+        }
+        sb.toString().trimEnd()
     }
 
     suspend fun readFileBytes(projectId: String, relPath: String): ByteArray? = withContext(Dispatchers.IO) {
@@ -708,6 +639,131 @@ var orig=console.error;console.error=function(){try{var p=[];for(var i=0;i<argum
             }
         }
 
+    suspend fun searchFiles(
+        projectId: String,
+        rawQuery: String,
+        pathFilter: String? = null,
+        maxResults: Int = 50,
+    ): List<WorkspaceSearchHit> = withContext(Dispatchers.IO) {
+        val query = rawQuery.trim()
+        require(query.isNotEmpty()) { "Search query cannot be empty." }
+        val dir = getWorkspaceDir(projectId)
+        val filterPrefix = pathFilter?.trim()?.trimStart('/')?.takeIf { it.isNotEmpty() }?.let { raw ->
+            resolveSafePath(dir, raw).relativeTo(dir).path.replace('\\', '/')
+        }
+
+        val binaryExts = setOf(
+            "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "zip",
+            "pdf", "woff", "woff2", "ttf", "otf", "mp3", "mp4", "wasm",
+        )
+        val hits = mutableListOf<WorkspaceSearchHit>()
+        val entries = listFilesSync(dir).filter { entry ->
+            if (filterPrefix == null) true
+            else entry.path == filterPrefix || entry.path.startsWith("$filterPrefix/")
+        }
+
+        // 1. Filename matches first
+        for (entry in entries) {
+            if (hits.size >= maxResults) break
+            if (entry.path.contains(query, ignoreCase = true)) {
+                hits.add(WorkspaceSearchHit(entry.path, null, "(file path match)"))
+            }
+        }
+
+        // 2. Content matches inside text files
+        for (entry in entries) {
+            if (hits.size >= maxResults) break
+            val ext = entry.path.substringAfterLast('.', "").lowercase(Locale.US)
+            if (ext in binaryExts || entry.size > maxFileBytes) continue
+            val content = runCatching { resolveSafePath(dir, entry.path).readText(Charsets.UTF_8) }.getOrNull() ?: continue
+            val lines = content.lines()
+            for (idx in lines.indices) {
+                if (hits.size >= maxResults) break
+                val line = lines[idx]
+                if (line.contains(query, ignoreCase = true)) {
+                    hits.add(WorkspaceSearchHit(entry.path, idx + 1, line.trim().take(200)))
+                }
+            }
+        }
+        hits
+    }
+
+    suspend fun verifyWorkspace(projectId: String): WorkspaceVerificationResult = withContext(Dispatchers.IO) {
+        val dir = getWorkspaceDir(projectId)
+        val files = listFilesSync(dir)
+        if (files.isEmpty()) {
+            return@withContext WorkspaceVerificationResult(
+                passed = true,
+                issues = emptyList(),
+                checkedFiles = 0,
+            )
+        }
+
+        val issues = mutableListOf<String>()
+        val existingSet = files.map { it.path }.toSet()
+
+        // 1. Validate index.html structure & local asset references
+        if ("index.html" in existingSet) {
+            val html = runCatching { resolveSafePath(dir, "index.html").readText(Charsets.UTF_8) }.getOrDefault("")
+            val refRegex = Regex("""<(?:script|link)\b[^>]*(?:src|href)=["']([^"'#?]+)["']""", RegexOption.IGNORE_CASE)
+            refRegex.findAll(html).forEach { m ->
+                val rawRef = m.groupValues[1].trim()
+                if (rawRef.isNotEmpty() &&
+                    !rawRef.startsWith("http://", ignoreCase = true) &&
+                    !rawRef.startsWith("https://", ignoreCase = true) &&
+                    !rawRef.startsWith("//") &&
+                    !rawRef.startsWith("data:", ignoreCase = true)
+                ) {
+                    val normalized = rawRef.removePrefix("./").trimStart('/')
+                    if (normalized.isNotEmpty() && normalized !in existingSet) {
+                        issues.add("index.html references missing local file: $normalized")
+                    }
+                }
+            }
+            val scriptOpens = Regex("<script\\b", RegexOption.IGNORE_CASE).findAll(html).count()
+            val scriptCloses = Regex("</script>", RegexOption.IGNORE_CASE).findAll(html).count()
+            if (scriptOpens > scriptCloses) {
+                issues.add("index.html has an unclosed <script> tag ($scriptOpens opened vs $scriptCloses closed).")
+            }
+        }
+
+        // 2. Check JavaScript & JSON files
+        var checkedCount = 0
+        for (entry in files) {
+            val ext = entry.path.substringAfterLast('.', "").lowercase(Locale.US)
+            if (entry.size > maxFileBytes) continue
+            when (ext) {
+                "js", "mjs" -> {
+                    checkedCount += 1
+                    val code = runCatching { resolveSafePath(dir, entry.path).readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                    val err = quickBalanceCheck(code)
+                    if (err != null) {
+                        issues.add("${entry.path}: $err")
+                    }
+                }
+                "json" -> {
+                    checkedCount += 1
+                    val raw = runCatching { resolveSafePath(dir, entry.path).readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                    val trimmed = raw.trim()
+                    if (trimmed.isNotEmpty()) {
+                        runCatching {
+                            if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
+                        }.onFailure { e ->
+                            issues.add("${entry.path}: Invalid JSON (${e.message?.take(100) ?: "parse error"})")
+                        }
+                    }
+                }
+                "html", "htm", "css" -> checkedCount += 1
+            }
+        }
+
+        WorkspaceVerificationResult(
+            passed = issues.isEmpty(),
+            issues = issues,
+            checkedFiles = checkedCount,
+        )
+    }
+
     private fun tokenize(input: String): List<String>? {
         val tokens = mutableListOf<String>()
         val current = StringBuilder()
@@ -831,7 +887,7 @@ var orig=console.error;console.error=function(){try{var p=[];for(var i=0;i<argum
     suspend fun saveChatMessages(projectId: String, messages: List<ChatMessage>) =
         withContext(Dispatchers.IO) {
             val arr = JSONArray()
-            messages.takeLast(50).forEach { msg ->
+            messages.takeLast(200).forEach { msg ->
                 arr.put(
                     JSONObject().apply {
                         put("id", msg.id)
@@ -900,6 +956,89 @@ var orig=console.error;console.error=function(){try{var p=[];for(var i=0;i<argum
             }
             File(chatDir, "$projectId.json").writeText(arr.toString(), Charsets.UTF_8)
         }
+
+    suspend fun loadHistoryDigest(projectId: String): String = withContext(Dispatchers.IO) {
+        val file = File(chatDir, "$projectId.digest.txt")
+        if (!file.exists()) return@withContext ""
+        runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+    }
+
+    suspend fun saveHistoryDigest(projectId: String, digest: String) = withContext(Dispatchers.IO) {
+        val file = File(chatDir, "$projectId.digest.txt")
+        if (digest.isBlank()) {
+            file.delete()
+        } else {
+            file.writeText(digest.take(ContextCompactor.MAX_CONTEXT_CHARS), Charsets.UTF_8)
+        }
+    }
+
+    suspend fun clearHistoryDigest(projectId: String) = withContext(Dispatchers.IO) {
+        File(chatDir, "$projectId.digest.txt").delete()
+    }
+
+    // ---- Persistent Agent Brain Memory ----
+
+    suspend fun loadAgentMemory(projectId: String): List<AgentMemoryEntry> = withContext(Dispatchers.IO) {
+        val file = File(chatDir, "$projectId.memory.json")
+        if (!file.exists()) return@withContext emptyList()
+        return@withContext try {
+            val arr = JSONArray(file.readText(Charsets.UTF_8))
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val key = o.optString("key").trim()
+                val note = o.optString("note").trim()
+                if (key.isEmpty() || note.isEmpty()) return@mapNotNull null
+                AgentMemoryEntry(
+                    key = key,
+                    category = o.optString("category", "decision").ifBlank { "decision" },
+                    note = note,
+                    updatedAt = o.optString("updatedAt", nowLabel()),
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun upsertAgentMemory(
+        projectId: String,
+        key: String,
+        category: String,
+        note: String,
+    ): List<AgentMemoryEntry> = withContext(Dispatchers.IO) {
+        val cleanKey = key.trim().take(80)
+        val cleanNote = note.trim().take(600)
+        val cleanCat = category.trim().lowercase(Locale.US).ifBlank { "decision" }
+        require(cleanKey.isNotEmpty() && cleanNote.isNotEmpty()) { "Memory key and note cannot be empty." }
+        val existing = loadAgentMemory(projectId).filterNot { it.key.equals(cleanKey, ignoreCase = true) }
+        val updated = (existing + AgentMemoryEntry(cleanKey, cleanCat, cleanNote, isoNow())).takeLast(40)
+        saveAgentMemoryList(projectId, updated)
+        updated
+    }
+
+    suspend fun deleteAgentMemory(projectId: String, key: String): List<AgentMemoryEntry> = withContext(Dispatchers.IO) {
+        val updated = loadAgentMemory(projectId).filterNot { it.key.equals(key.trim(), ignoreCase = true) }
+        saveAgentMemoryList(projectId, updated)
+        updated
+    }
+
+    suspend fun clearAgentMemory(projectId: String) = withContext(Dispatchers.IO) {
+        File(chatDir, "$projectId.memory.json").delete()
+    }
+
+    private fun saveAgentMemoryList(projectId: String, items: List<AgentMemoryEntry>) {
+        val arr = JSONArray()
+        items.forEach { entry ->
+            arr.put(
+                JSONObject()
+                    .put("key", entry.key)
+                    .put("category", entry.category)
+                    .put("note", entry.note)
+                    .put("updatedAt", entry.updatedAt),
+            )
+        }
+        File(chatDir, "$projectId.memory.json").writeText(arr.toString(), Charsets.UTF_8)
+    }
 
     suspend fun loadTerminalEntries(projectId: String): List<TerminalEntry> =
         withContext(Dispatchers.IO) {

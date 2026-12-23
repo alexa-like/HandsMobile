@@ -6,14 +6,18 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.data.AgentMemoryEntry
 import com.example.data.AgentRepository
 import com.example.data.AgentTurnCallbacks
+import com.example.data.AiProvider
 import com.example.data.AppSettings
 import com.example.data.AutonomyMode
 import com.example.data.ChatMessage
 import com.example.data.CloudProject
 import com.example.data.CloudSyncHelpers
 import com.example.data.CloudSyncRepository
+import com.example.data.CloudflareAiClient
+import com.example.data.ContextCompactor
 import com.example.data.MobilePane
 import com.example.data.PendingCommandApproval
 import com.example.data.PreviewErrorEvent
@@ -40,6 +44,7 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -75,6 +80,7 @@ data class MainUiState(
     val agentElapsedMs: Long = 0L,
     val liveSteps: List<AgentToolStep> = emptyList(),
     val livePlan: List<AgentPlanItem> = emptyList(),
+    val agentMemory: List<AgentMemoryEntry> = emptyList(),
     val pendingApproval: PendingCommandApproval? = null,
     val appSettings: AppSettings = AppSettings(),
     val updateResult: UpdateCheckResult? = null,
@@ -82,6 +88,9 @@ data class MainUiState(
     val updateError: String? = null,
     val backendProbeStatus: String? = null,
     val backendProbing: Boolean = false,
+    val aiTestStatus: String? = null,
+    val aiTestSuccess: Boolean? = null,
+    val aiTesting: Boolean = false,
     val prootConnection: ProotConnection? = null,
     val searchQuery: String = "",
     val searchSource: SearchSource = SearchSource.ALL,
@@ -111,7 +120,8 @@ class MainViewModel @JvmOverloads constructor(
     val workspace = WorkspaceRepository(application)
     private val webSearch = WebSearchClient()
     private val prootBridge = ProotBridgeClient()
-    private val agent = AgentRepository(workspace, webSearch, prootBridge)
+    private val cloudflareAi = CloudflareAiClient()
+    private val agent = AgentRepository(workspace, webSearch, prootBridge, cloudflareAi)
     private val settingsStore = SettingsStore(application)
     private val cloudSync = CloudSyncRepository(application)
     private val updateClient = UpdateAndProbeClient()
@@ -126,6 +136,10 @@ class MainViewModel @JvmOverloads constructor(
     private var timerJob: Job? = null
     private var approvalDeferred: CompletableDeferred<Boolean>? = null
     private var cloudObserveJob: Job? = null
+    private var historyCompactJob: Job? = null
+    private var searchJob: Job? = null
+    private var readPageJob: Job? = null
+    private val historyDigestCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     init {
         viewModelScope.launch {
@@ -156,6 +170,7 @@ class MainViewModel @JvmOverloads constructor(
         val files = workspace.listFiles(projectId)
         val messages = workspace.loadChatMessages(projectId)
         val terminal = workspace.loadTerminalEntries(projectId)
+        val memory = workspace.loadAgentMemory(projectId)
         val firstEditable = files.firstOrNull { it.path == "index.html" }?.path
             ?: files.firstOrNull()?.path
         val editorContent = if (firstEditable != null && !isRasterImage(firstEditable)) {
@@ -173,9 +188,35 @@ class MainViewModel @JvmOverloads constructor(
                 editorSavedNotice = false,
                 messages = messages,
                 terminalEntries = terminal,
+                agentMemory = memory,
                 previewErrors = emptyList(),
                 previewVersion = it.previewVersion + 1,
             )
+        }
+        val storedDigest = workspace.loadHistoryDigest(projectId)
+        if (storedDigest.isNotBlank()) {
+            historyDigestCache[projectId] = storedDigest
+        }
+        scheduleBackgroundHistoryCompaction(projectId, messages)
+    }
+
+    private fun scheduleBackgroundHistoryCompaction(projectId: String, messages: List<ChatMessage>) {
+        historyCompactJob?.cancel()
+        if (messages.isEmpty()) {
+            historyDigestCache.remove(projectId)
+            viewModelScope.launch(Dispatchers.IO) {
+                workspace.clearHistoryDigest(projectId)
+            }
+            return
+        }
+        val snapshot = messages.toList()
+        historyCompactJob = viewModelScope.launch(Dispatchers.Default) {
+            val digest = ContextCompactor.compactHistory(
+                messages = snapshot,
+                maxChars = ContextCompactor.MAX_CONTEXT_CHARS,
+            )
+            historyDigestCache[projectId] = digest
+            workspace.saveHistoryDigest(projectId, digest)
         }
     }
 
@@ -561,7 +602,29 @@ class MainViewModel @JvmOverloads constructor(
         if (id.isBlank()) return
         viewModelScope.launch {
             _state.update { it.copy(messages = emptyList(), livePlan = emptyList(), liveSteps = emptyList()) }
+            historyCompactJob?.cancel()
+            historyDigestCache.remove(id)
             workspace.saveChatMessages(id, emptyList())
+            workspace.clearHistoryDigest(id)
+        }
+    }
+
+    fun deleteAgentMemory(key: String) {
+        val id = _state.value.activeProjectId
+        if (id.isBlank()) return
+        viewModelScope.launch {
+            val updated = workspace.deleteAgentMemory(id, key)
+            _state.update { it.copy(agentMemory = updated) }
+        }
+    }
+
+    fun clearAgentMemory() {
+        val id = _state.value.activeProjectId
+        if (id.isBlank()) return
+        viewModelScope.launch {
+            workspace.clearAgentMemory(id)
+            _state.update { it.copy(agentMemory = emptyList()) }
+            emitToast("Cleared agent memory for this project.")
         }
     }
 
@@ -584,6 +647,11 @@ class MainViewModel @JvmOverloads constructor(
         val prompt = rawPrompt.trim()
         val s = _state.value
         if (prompt.isEmpty() || s.agentRunning || s.activeProjectId.isBlank()) return
+        if (!s.appSettings.isAiConfigured) {
+            _state.update { it.copy(showSettingsModal = true) }
+            emitToast("Add your Cloudflare Workers AI Account ID and API token first.")
+            return
+        }
 
         val projectId = s.activeProjectId
         val userMsg = ChatMessage(
@@ -621,9 +689,10 @@ class MainViewModel @JvmOverloads constructor(
                     projectId = projectId,
                     userPrompt = prompt,
                     history = historyBefore,
-                    reasoningMode = _state.value.appSettings.reasoningMode,
-                    autonomyMode = _state.value.appSettings.autonomyMode,
+                    settings = _state.value.appSettings,
                     prootConnection = _state.value.prootConnection,
+                    precomputedHistoryDigest = historyDigestCache[projectId],
+                    previewErrors = s.previewErrors,
                     callbacks = AgentTurnCallbacks(
                         onPlanUpdate = { plan ->
                             _state.update { it.copy(livePlan = plan) }
@@ -655,6 +724,12 @@ class MainViewModel @JvmOverloads constructor(
                             _state.update { it.copy(pendingApproval = approval) }
                             deferred.await()
                         },
+                        onMemoryChanged = {
+                            viewModelScope.launch {
+                                val updatedMem = workspace.loadAgentMemory(projectId)
+                                _state.update { it.copy(agentMemory = updatedMem) }
+                            }
+                        },
                     ),
                 )
 
@@ -675,6 +750,7 @@ class MainViewModel @JvmOverloads constructor(
                 workspace.saveChatMessages(projectId, finalMessages)
                 val files = workspace.listFiles(projectId)
                 val projects = workspace.listProjects()
+                val updatedMemory = workspace.loadAgentMemory(projectId)
                 val sel = _state.value.selectedFilePath
                 val refreshedEditor = if (sel != null && !isRasterImage(sel)) {
                     runCatching { workspace.readFile(projectId, sel) }.getOrNull()
@@ -684,6 +760,7 @@ class MainViewModel @JvmOverloads constructor(
                     it.copy(
                         projects = projects,
                         files = files,
+                        agentMemory = updatedMemory,
                         editorContent = if (!it.editorDirty && refreshedEditor != null) refreshedEditor else it.editorContent,
                         messages = finalMessages,
                         previewErrors = emptyList(),
@@ -694,6 +771,7 @@ class MainViewModel @JvmOverloads constructor(
                 if (_state.value.cloudUser != null && _state.value.appSettings.autoCloudSync) {
                     pushActiveProjectToCloud(silent = true)
                 }
+                scheduleBackgroundHistoryCompaction(projectId, finalMessages)
             } catch (e: TimeoutCancellationException) {
                 appendErrorMessage(projectId, "The AI agent timed out. Please try again or switch to Fast mode.")
             } catch (e: CancellationException) {
@@ -778,7 +856,19 @@ class MainViewModel @JvmOverloads constructor(
     // ---- Web Search ----
 
     fun setSearchQuery(query: String) {
-        _state.update { it.copy(searchQuery = query) }
+        if (query.isEmpty()) {
+            searchJob?.cancel()
+            readPageJob?.cancel()
+            _state.update {
+                it.copy(
+                    searchQuery = "",
+                    searchState = UiState.Idle,
+                    readingPage = UiState.Idle,
+                )
+            }
+        } else {
+            _state.update { it.copy(searchQuery = query) }
+        }
     }
 
     fun setSearchSource(source: SearchSource) {
@@ -792,32 +882,42 @@ class MainViewModel @JvmOverloads constructor(
         val q = _state.value.searchQuery.trim()
         if (q.isEmpty()) return
         val source = _state.value.searchSource
-        viewModelScope.launch {
+        searchJob?.cancel()
+        readPageJob?.cancel()
+        searchJob = viewModelScope.launch {
             _state.update { it.copy(searchState = UiState.Loading, readingPage = UiState.Idle) }
-            runCatching { webSearch.search(q, source) }
-                .onSuccess { resp ->
-                    _state.update { it.copy(searchState = UiState.Success(resp)) }
-                }
-                .onFailure { e ->
-                    _state.update { it.copy(searchState = UiState.Error(e.message ?: "Search failed.")) }
-                }
+            try {
+                val resp = webSearch.search(q, source)
+                _state.update { it.copy(searchState = UiState.Success(resp)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(searchState = UiState.Error(e.message ?: "Search failed.")) }
+            }
         }
     }
 
     fun openReadablePage(url: String) {
-        viewModelScope.launch {
+        val normalized = url.trim().let { raw ->
+            if (raw.isNotEmpty() && !raw.contains("://")) "https://$raw" else raw
+        }
+        if (normalized.isEmpty()) return
+        readPageJob?.cancel()
+        readPageJob = viewModelScope.launch {
             _state.update { it.copy(readingPage = UiState.Loading) }
-            runCatching { webSearch.readPage(url) }
-                .onSuccess { page ->
-                    _state.update { it.copy(readingPage = UiState.Success(page)) }
-                }
-                .onFailure { e ->
-                    _state.update { it.copy(readingPage = UiState.Error(e.message ?: "Could not load page.")) }
-                }
+            try {
+                val page = webSearch.readPage(normalized)
+                _state.update { it.copy(readingPage = UiState.Success(page)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(readingPage = UiState.Error(e.message ?: "Could not load page.")) }
+            }
         }
     }
 
     fun closeReadablePage() {
+        readPageJob?.cancel()
         _state.update { it.copy(readingPage = UiState.Idle) }
     }
 
@@ -987,6 +1087,61 @@ class MainViewModel @JvmOverloads constructor(
                 }
                 .onFailure { e ->
                     _state.update { it.copy(backendProbing = false, backendProbeStatus = "Error: ${e.message}") }
+                }
+        }
+    }
+
+    fun saveAiProviderSettings(
+        provider: AiProvider,
+        accountId: String,
+        apiKey: String,
+        model: String,
+    ) {
+        viewModelScope.launch {
+            val next = _state.value.appSettings.copy(
+                aiProvider = provider,
+                cloudflareAccountId = accountId.trim(),
+                cloudflareApiKey = apiKey.trim(),
+                cloudflareModel = model.trim(),
+            )
+            settingsStore.saveSettings(next)
+            _state.update { it.copy(aiTestStatus = null, aiTestSuccess = null) }
+            emitToast(
+                if (next.isAiConfigured) "Saved ${provider.label} settings."
+                else "Saved provider settings. Enter both Account ID and API token to enable chat.",
+            )
+        }
+    }
+
+    fun clearCloudflareApiKey() {
+        viewModelScope.launch {
+            settingsStore.clearCloudflareApiKey()
+            _state.update { it.copy(aiTestStatus = null, aiTestSuccess = null) }
+            emitToast("Cleared saved Cloudflare API token.")
+        }
+    }
+
+    fun testCloudflareConnection(accountId: String, apiKey: String, model: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(aiTesting = true, aiTestStatus = null, aiTestSuccess = null) }
+            cloudflareAi.testConnection(accountId, apiKey, model)
+                .onSuccess { message ->
+                    _state.update {
+                        it.copy(
+                            aiTesting = false,
+                            aiTestStatus = message,
+                            aiTestSuccess = true,
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    _state.update {
+                        it.copy(
+                            aiTesting = false,
+                            aiTestStatus = e.message ?: "Connection failed.",
+                            aiTestSuccess = false,
+                        )
+                    }
                 }
         }
     }

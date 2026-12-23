@@ -40,6 +40,51 @@ enum class AutonomyMode(val key: String) {
     }
 }
 
+enum class AiProvider(val label: String, val key: String, val shortLabel: String) {
+    CLOUDFLARE_WORKERS_AI(
+        label = "Cloudflare Workers AI",
+        key = "cloudflare_workers_ai",
+        shortLabel = "Cloudflare AI",
+    );
+
+    companion object {
+        fun fromKey(raw: String?): AiProvider =
+            entries.firstOrNull { it.key == raw } ?: CLOUDFLARE_WORKERS_AI
+    }
+}
+
+data class CloudflareModelOption(
+    val id: String,
+    val label: String,
+    val tag: String,
+)
+
+const val DEFAULT_CLOUDFLARE_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+const val FAST_CLOUDFLARE_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast"
+
+val CURATED_CLOUDFLARE_MODELS = listOf(
+    CloudflareModelOption(
+        id = "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        label = "Llama 3.3 70B",
+        tag = "Default",
+    ),
+    CloudflareModelOption(
+        id = "@cf/qwen/qwen2.5-coder-32b-instruct",
+        label = "Qwen 2.5 Coder 32B",
+        tag = "Code",
+    ),
+    CloudflareModelOption(
+        id = "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",
+        label = "DeepSeek R1 32B",
+        tag = "Reason",
+    ),
+    CloudflareModelOption(
+        id = "@cf/meta/llama-3.1-8b-instruct-fast",
+        label = "Llama 3.1 8B Fast",
+        tag = "Fast",
+    ),
+)
+
 enum class SearchSource(val id: String, val label: String) {
     ALL("all", "All"),
     WEB("web", "Web"),
@@ -102,6 +147,19 @@ data class PendingCommandApproval(
     val id: String,
     val command: String,
     val reason: String,
+)
+
+data class AgentMemoryEntry(
+    val key: String,
+    val category: String, // "architecture" | "decision" | "preference" | "bugfix" | "summary"
+    val note: String,
+    val updatedAt: String,
+)
+
+data class WorkspaceVerificationResult(
+    val passed: Boolean,
+    val issues: List<String>,
+    val checkedFiles: Int,
 )
 
 data class ChatMessage(
@@ -169,7 +227,19 @@ data class AppSettings(
     val autoCloudSync: Boolean = true,
     val autonomyMode: AutonomyMode = AutonomyMode.ASK_RISKY,
     val reasoningMode: ReasoningMode = ReasoningMode.AUTO,
-)
+    val aiProvider: AiProvider = AiProvider.CLOUDFLARE_WORKERS_AI,
+    val cloudflareAccountId: String = "",
+    val cloudflareApiKey: String = "",
+    val cloudflareModel: String = DEFAULT_CLOUDFLARE_MODEL,
+) {
+    val isAiConfigured: Boolean
+        get() = when (aiProvider) {
+            AiProvider.CLOUDFLARE_WORKERS_AI ->
+                cloudflareAccountId.trim().isNotEmpty() &&
+                    cloudflareApiKey.trim().isNotEmpty() &&
+                    cloudflareModel.trim().isNotEmpty()
+        }
+}
 
 data class UpdateCheckResult(
     val hasUpdate: Boolean,
