@@ -37,3 +37,67 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+@keyframes agent-glow-sweep {
+  0% {
+    transform: translateX(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.7;
+  }
+  80% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+}
+
+@keyframes agent-beacon-halo {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes agent-beacon-core {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 1;
+  }
+}
+
+.agent-glow-sweep {
+  animation: agent-glow-sweep 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.agent-beacon-halo {
+  animation: agent-beacon-halo 1.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.agent-beacon-core {
+  animation: agent-beacon-core 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-glow-sweep,
+  .agent-beacon-halo,
+  .agent-beacon-core {
+    animation: none;
+  }
+}
+

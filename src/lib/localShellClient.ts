@@ -983,30 +983,51 @@ export async function runLocalShellAgentTurn(options: {
                 error?: string;
               };
               if (!inspectRes.ok) {
-                throw new Error(payload.error || `Browser inspection failed (HTTP ${inspectRes.status}).`);
+                if (
+                  inspectRes.status === 404 ||
+                  inspectRes.status === 405 ||
+                  inspectRes.status === 501
+                ) {
+                  inspection = {
+                    ok: true,
+                    path: inspectReq.path,
+                    checkedAt: new Date().toISOString(),
+                    durationMs: 0,
+                    browserAvailable: false,
+                    viewports: [],
+                    screenshots: [],
+                    summary:
+                      'Cloud browser inspection endpoint is not available on this backend version yet; verified local preview bundle with check_preview instead.',
+                  };
+                } else {
+                  throw new Error(
+                    payload.error || `Browser inspection failed (HTTP ${inspectRes.status}).`
+                  );
+                }
+              } else {
+                const resolvedShots = (payload.screenshots ?? []).map((shot) => ({
+                  ...shot,
+                  url: shot.url.startsWith('/') ? resolveApiUrl(shot.url, backendUrl) : shot.url,
+                }));
+                inspection = {
+                  ok: Boolean(payload.ok),
+                  projectId: payload.projectId,
+                  path: payload.path || '/',
+                  checkedAt: payload.checkedAt || new Date().toISOString(),
+                  durationMs: payload.durationMs || 0,
+                  browserAvailable: payload.browserAvailable ?? true,
+                  viewports: (payload.viewports ?? []).map((vp) => ({
+                    ...vp,
+                    screenshotUrl:
+                      typeof vp.screenshotUrl === 'string' && vp.screenshotUrl.startsWith('/')
+                        ? resolveApiUrl(vp.screenshotUrl, backendUrl)
+                        : vp.screenshotUrl,
+                  })),
+                  screenshots: resolvedShots,
+                  summary: payload.summary || 'Browser inspection completed.',
+                  error: payload.error,
+                };
               }
-              const resolvedShots = (payload.screenshots ?? []).map((shot) => ({
-                ...shot,
-                url: shot.url.startsWith('/') ? resolveApiUrl(shot.url, backendUrl) : shot.url,
-              }));
-              inspection = {
-                ok: Boolean(payload.ok),
-                projectId: payload.projectId,
-                path: payload.path || '/',
-                checkedAt: payload.checkedAt || new Date().toISOString(),
-                durationMs: payload.durationMs || 0,
-                browserAvailable: payload.browserAvailable ?? true,
-                viewports: (payload.viewports ?? []).map((vp) => ({
-                  ...vp,
-                  screenshotUrl:
-                    typeof vp.screenshotUrl === 'string' && vp.screenshotUrl.startsWith('/')
-                      ? resolveApiUrl(vp.screenshotUrl, backendUrl)
-                      : vp.screenshotUrl,
-                })),
-                screenshots: resolvedShots,
-                summary: payload.summary || 'Browser inspection completed.',
-                error: payload.error,
-              };
             }
 
             isError = !inspection.browserAvailable;

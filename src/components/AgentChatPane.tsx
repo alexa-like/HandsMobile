@@ -30,6 +30,7 @@ import {
   PendingCommandApproval,
 } from '../types/agent';
 import { AgentMarkdown } from './AgentMarkdown';
+import { formatElapsedTime, getRunningStatusLabel } from '../lib/agentTimer';
 
 export type ReasoningMode = 'auto' | 'fast' | 'deep';
 
@@ -381,8 +382,24 @@ export function AgentChatPane({
   undoingSnapshotId,
 }: AgentChatPaneProps) {
   const [input, setInput] = useState('');
+  const [elapsedMs, setElapsedMs] = useState(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (!running) {
+      setElapsedMs(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setElapsedMs(0);
+    const intervalId = window.setInterval(() => {
+      setElapsedMs(Date.now() - startedAt);
+    }, 100);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [running]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -627,9 +644,44 @@ export function AgentChatPane({
 
         {running && (
           <div className="space-y-2">
-            <div className="flex items-center gap-2 text-xs font-medium text-[#1D4ED8]">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-              <span>Working on your workspace...</span>
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="agent-running-indicator"
+              className="relative overflow-hidden rounded-xl border border-[#BFDBFE] bg-[#EFF6FF]/75 px-3.5 py-2.5 shadow-[0_0_18px_rgba(29,78,216,0.12)]"
+            >
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-white/75 to-transparent agent-glow-sweep"
+              />
+              <div className="relative flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="relative inline-flex items-center justify-center w-4 h-4 shrink-0" aria-hidden="true">
+                    <span className="absolute inset-0 rounded-full bg-[#3B82F6]/35 agent-beacon-halo" />
+                    <span className="relative w-2 h-2 rounded-full bg-[#1D4ED8] shadow-[0_0_10px_rgba(29,78,216,0.85)] agent-beacon-core" />
+                  </span>
+                  <span className="text-xs font-medium text-[#1E3A8A] truncate">
+                    {getRunningStatusLabel(liveSteps)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 text-xs">
+                  {liveSteps.length > 0 && (
+                    <>
+                      <span className="text-[11px] font-medium text-[#475569] tabular-nums">
+                        {liveSteps.length} {liveSteps.length === 1 ? 'step' : 'steps'}
+                      </span>
+                      <span className="text-[#94A3B8]" aria-hidden="true">·</span>
+                    </>
+                  )}
+                  <time
+                    data-testid="agent-elapsed-timer"
+                    aria-label="Elapsed time"
+                    className="font-mono text-xs font-semibold text-[#1D4ED8] tabular-nums"
+                  >
+                    {formatElapsedTime(elapsedMs)}
+                  </time>
+                </div>
+              </div>
             </div>
             {livePlan.length > 0 && (
               <PlanChecklistCard steps={livePlan} defaultExpanded={true} />

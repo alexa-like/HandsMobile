@@ -1,3 +1,8 @@
+import {
+  getEffectiveBackendBase,
+  isNativeCapacitorEnvironment,
+} from './backendConnection';
+
 export const SETTINGS_STORAGE_KEY = 'handsmobile:settings:v1';
 
 export interface AppSettings {
@@ -61,15 +66,17 @@ export function getBakedGithubRepo(): string {
 }
 
 export function getDefaultBackendUrl(): string {
+  let baked = '';
   try {
     if (typeof __DEFAULT_BACKEND_URL__ === 'string' && __DEFAULT_BACKEND_URL__.trim()) {
       const check = validateBackendUrl(__DEFAULT_BACKEND_URL__);
-      if (check.valid) return check.normalizedUrl;
+      if (check.valid) baked = check.normalizedUrl;
     }
   } catch {
     // Running outside Vite bundle
   }
-  return '';
+  if (baked) return baked;
+  return isNativeCapacitorEnvironment() ? getEffectiveBackendBase('', '', true) : '';
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -470,9 +477,13 @@ export function validateProotBridgeUrl(raw: string): {
 }
 
 export function resolveApiUrl(apiPath: string, backendUrl?: string): string {
-  const base = (backendUrl ?? '').trim().replace(/\/+$/, '');
+  const effectiveBase = getEffectiveBackendBase(
+    backendUrl,
+    getDefaultBackendUrl(),
+    isNativeCapacitorEnvironment()
+  );
   const path = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
-  return base ? `${base}${path}` : path;
+  return effectiveBase ? `${effectiveBase}${path}` : path;
 }
 
 export function formatBytes(bytes: number): string {

@@ -22,6 +22,7 @@ import {
   evaluateGithubReleases,
   formatBytes,
   getBakedGithubRepo,
+  getDefaultBackendUrl,
   getInstalledAppIdentity,
   getNativeApkUpdater,
   loadAppSettings,
@@ -30,6 +31,10 @@ import {
   subscribeApkUpdateProgress,
   type GithubReleaseRecord,
 } from './lib/appConfig';
+import {
+  isNativeCapacitorEnvironment,
+  probeBackendConnection,
+} from './lib/backendConnection';
 import {
   type LocalShellStatus,
   getLocalShellStatus,
@@ -580,6 +585,48 @@ export default function App() {
     };
   }, [showToast]);
 
+  // Non-blocking backend handshake: automatically connects APK to hosted backend,
+  // adapts to backend protocol/runtimeConfig changes without rebuilding the APK,
+  // and stays backward-compatible with older websites.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function syncBackendHandshake() {
+      const isNative = isNativeCapacitorEnvironment();
+      const probe = await probeBackendConnection({
+        configuredBackendUrl: appSettings.backendUrl,
+        bakedBackendUrl: getDefaultBackendUrl(),
+        isNative,
+      });
+      if (cancelled || !probe.reachable || !probe.status) return;
+
+      const recommended = probe.status.runtimeConfig.recommendedBackendUrl;
+      if (isNative) {
+        const nextUrl =
+          recommended && !appSettings.backendUrl.trim()
+            ? recommended
+            : probe.usedFallbackOrigin && probe.resolvedBackendUrl
+              ? probe.resolvedBackendUrl
+              : '';
+        if (nextUrl && nextUrl !== appSettings.backendUrl) {
+          setAppSettings((prev) => {
+            if (prev.backendUrl.trim() && !probe.usedFallbackOrigin) return prev;
+            const updated = { ...prev, backendUrl: nextUrl };
+            saveAppSettings(updated);
+            return updated;
+          });
+        }
+      }
+    }
+
+    void syncBackendHandshake();
+    return () => {
+      cancelled = true;
+    };
+    // Run on launch and whenever explicit backendUrl setting changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appSettings.backendUrl]);
+
   // Optional silent auto-check for new APK builds on launch
   useEffect(() => {
     if (!appSettings.autoCheckUpdates) return;
@@ -598,24 +645,21 @@ export default function App() {
       });
       if (repo) params.set('repo', repo);
 
-      const shouldTryBackend = Boolean(appSettings.backendUrl) || !getNativeApkUpdater();
-      if (shouldTryBackend) {
-        try {
-          const url = resolveApiUrl(`/api/updates/check?${params.toString()}`, appSettings.backendUrl);
-          const res = await fetch(url);
-          if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
-            const data = (await res.json()) as UpdateCheckResult;
-            if (!cancelled && data && typeof data.hasUpdate === 'boolean') {
-              setUpdateResult(data);
-              if (data.hasUpdate) {
-                setUpdateBannerDismissed(false);
-              }
-              return;
+      try {
+        const url = resolveApiUrl(`/api/updates/check?${params.toString()}`, appSettings.backendUrl);
+        const res = await fetch(url);
+        if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+          const data = (await res.json()) as UpdateCheckResult;
+          if (!cancelled && data && typeof data.hasUpdate === 'boolean') {
+            setUpdateResult(data);
+            if (data.hasUpdate) {
+              setUpdateBannerDismissed(false);
             }
+            return;
           }
-        } catch {
-          // Fallback directly to GitHub Releases if repo is baked into APK
         }
+      } catch {
+        // Fallback directly to GitHub Releases if repo is baked into APK
       }
 
       if (repo) {
@@ -1899,8 +1943,8 @@ export default function App() {
             } else {
               const res = await fetch(
                 resolveApiUrl(
-                  appSettings.backendUrl,
-                  `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(f.path)}`
+                  `/api/projects/${encodeURIComponent(activeProjectId)}/file?path=${encodeURIComponent(f.path)}`,
+                  appSettings.backendUrl
                 )
               );
               if (!res.ok) continue;
@@ -1967,7 +2011,7 @@ export default function App() {
           }
           targetId = activeProjectId;
         } else {
-          const createRes = await fetch(resolveApiUrl(appSettings.backendUrl, '/api/projects'), {
+          const createRes = await fetch(resolveApiUrl('/api/projects', appSettings.backendUrl), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ name: pulled.project.name }),
@@ -1978,8 +2022,8 @@ export default function App() {
           for (const f of pulled.files) {
             await fetch(
               resolveApiUrl(
-                appSettings.backendUrl,
-                `/api/projects/${encodeURIComponent(targetId)}/file`
+                `/api/projects/${encodeURIComponent(targetId)}/file`,
+                appSettings.backendUrl
               ),
               {
                 method: 'PUT',

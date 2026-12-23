@@ -39,6 +39,7 @@ import {
   DEFAULT_CF_FALLBACK_MODEL,
   DEFAULT_CF_PRIMARY_MODEL,
   getCloudflareConfig,
+  getCloudflarePoolStatus,
   isCloudflareAiConfigured,
 } from './src/lib/cloudflareAi.ts';
 import {
@@ -47,6 +48,10 @@ import {
   parseGithubExpandedAssetsHtml,
   type GithubReleaseRecord,
 } from './src/lib/appConfig.ts';
+import {
+  BACKEND_PROTOCOL_VERSION,
+  normalizeHttpsOrLoopbackOrigin,
+} from './src/lib/backendConnection.ts';
 import { fetchWebPage, searchFreeWeb, type SearchSourceFilter } from './src/lib/freeWebSearch.ts';
 import { buildSingleFileProotInstaller } from './src/lib/prootBridgeKit.ts';
 import {
@@ -158,7 +163,10 @@ async function createServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type,Authorization,X-HandsMobile-Version,X-HandsMobile-Platform'
+      );
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -235,16 +243,45 @@ async function createServer() {
 
   app.get('/api/backend/status', (_req, res) => {
     const cfConfig = getCloudflareConfig();
+    const cfPool = getCloudflarePoolStatus();
+    const primaryModel = cfConfig?.primaryModel ?? DEFAULT_CF_PRIMARY_MODEL;
+    const fallbackModel = cfConfig?.fallbackModel ?? DEFAULT_CF_FALLBACK_MODEL;
+    const recommendedBackendUrl =
+      normalizeHttpsOrLoopbackOrigin(process.env.HANDSMOBILE_PUBLIC_URL || '') ?? undefined;
+
     res.json({
       ok: true,
       service: 'HandsMobile AI Backend',
       provider: 'cloudflare-workers-ai',
       version: getCurrentVersion(),
+      protocolVersion: BACKEND_PROTOCOL_VERSION,
+      minApkVersion: '1.0.0',
       cloudflareConfigured: isCloudflareAiConfigured(),
-      primaryModel: cfConfig?.primaryModel ?? DEFAULT_CF_PRIMARY_MODEL,
-      fallbackModel: cfConfig?.fallbackModel ?? DEFAULT_CF_FALLBACK_MODEL,
+      cloudflarePool: cfPool,
+      primaryModel,
+      fallbackModel,
       githubRepo: detectServerGithubRepo(),
       apkAuthSupported: true,
+      capabilities: {
+        agentRun: true,
+        agentStep: true,
+        multiAccountCloudflare: true,
+        inspectFiles: true,
+        search: true,
+        readUrl: true,
+        apkAuth: true,
+        updatesCheck: true,
+        prootInstaller: true,
+        openHandsProxy: true,
+      },
+      runtimeConfig: {
+        primaryModel,
+        fallbackModel,
+        maxAgentStepRounds: 24,
+        searchResultLimit: 8,
+        readUrlMaxChars: 12000,
+        ...(recommendedBackendUrl ? { recommendedBackendUrl } : {}),
+      },
       mode: process.env.NODE_ENV === 'production' ? 'production-backend' : 'development',
     });
   });
@@ -411,7 +448,10 @@ async function createServer() {
             : undefined,
         toolResults: Array.isArray(req.body?.toolResults) ? req.body.toolResults.slice(0, 20) : undefined,
       });
-      res.json(result);
+      res.json({
+        ...result,
+        protocolVersion: BACKEND_PROTOCOL_VERSION,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Agent step failed.',
@@ -1348,6 +1388,7 @@ async function createServer() {
   const renderBackendStatusPage = (_req: express.Request, res: express.Response) => {
     const cfReady = isCloudflareAiConfigured();
     const cfConfig = getCloudflareConfig();
+    const cfPool = getCloudflarePoolStatus();
     const version = getCurrentVersion();
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html>
@@ -1372,14 +1413,18 @@ async function createServer() {
 </head>
 <body>
   <main class="card">
-    <div class="badge ${cfReady ? 'ok' : 'warn'}">${cfReady ? 'Cloudflare Workers AI Ready' : 'Cloudflare Workers AI Keys Not Set'}</div>
+    <div class="badge ${cfReady ? 'ok' : 'warn'}">${
+      cfReady
+        ? `Cloudflare Workers AI Ready (${cfPool.configuredCount} ${cfPool.configuredCount === 1 ? 'account' : 'accounts'}${cfPool.failoverReady ? ' · failover active' : ''})`
+        : 'Cloudflare Workers AI Keys Not Set'
+    }</div>
     <h1>HandsMobile AI Backend</h1>
     <p>This deployment serves the Cloudflare Workers AI agent (<code>${cfConfig?.primaryModel ?? DEFAULT_CF_PRIMARY_MODEL}</code> with fallback <code>${cfConfig?.fallbackModel ?? DEFAULT_CF_FALLBACK_MODEL}</code>), isolated app workspaces, live preview, web search, and update endpoints for the <strong>HandsMobile Android APK</strong>.</p>
     <div class="url-box">
       <span id="backend-origin" style="flex:1"></span>
       <button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(location.origin).then(()=>{this.textContent='Copied!'})">Copy URL</button>
     </div>
-    <p style="font-size:12px">Set <code>CLOUDFLARE_ACCOUNT_ID</code> and <code>CLOUDFLARE_API_TOKEN</code> on this server, then paste this URL into <strong>Settings</strong> inside the Android APK.</p>
+    <p style="font-size:12px">Set <code>CLOUDFLARE_ACCOUNT_ID</code> and <code>CLOUDFLARE_API_TOKEN</code> on this server (plus optional <code>CLOUDFLARE_ACCOUNT_ID_2</code> and <code>CLOUDFLARE_API_TOKEN_2</code> for automatic failover), then paste this URL into <strong>Settings</strong> inside the Android APK.</p>
     <div class="meta">
       <span>API v${version}</span>
       <a href="/api/backend/status">JSON Status</a>

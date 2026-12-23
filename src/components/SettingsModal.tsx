@@ -34,6 +34,12 @@ import {
   type GithubReleaseRecord,
 } from '../lib/appConfig';
 import {
+  DEFAULT_HOSTED_BACKEND_URLS,
+  isNativeCapacitorEnvironment,
+  parseBackendStatusPayload,
+  type NormalizedBackendStatus,
+} from '../lib/backendConnection';
+import {
   getLocalShellStatus,
   setupLocalShellEnvironment,
   subscribeLocalShellSetupProgress,
@@ -105,6 +111,8 @@ export function SettingsModal({
   const [backendStatus, setBackendStatus] = useState<{
     ok: boolean;
     message: string;
+    parsed?: NormalizedBackendStatus;
+    pool?: NormalizedBackendStatus['cloudflarePool'];
   } | null>(null);
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -149,6 +157,35 @@ export function SettingsModal({
     setAutoCheck(settings.autoCheckUpdates);
     void getInstalledAppIdentity().then(onInstalledIdentityChange);
     void getLocalShellStatus().then(onLocalShellStatusChange);
+
+    const check = validateBackendUrl(settings.backendUrl);
+    if (check.valid) {
+      let cancelled = false;
+      const target = resolveApiUrl('/api/backend/status', check.normalizedUrl);
+      fetch(target)
+        .then(async (res) => {
+          const json = await res.json().catch(() => null);
+          const parsed = parseBackendStatusPayload(json);
+          if (cancelled || !res.ok || !parsed.ok) return;
+          const count = parsed.cloudflarePool?.configuredCount ?? (parsed.cloudflareConfigured ? 1 : 0);
+          const activeLabel = parsed.cloudflarePool?.activeLabel;
+          const protoTag = parsed.legacyBackend ? 'Legacy compatible' : `API v${parsed.protocolVersion}`;
+          setBackendStatus({
+            ok: parsed.cloudflareConfigured,
+            parsed,
+            pool: parsed.cloudflarePool,
+            message: parsed.cloudflareConfigured
+              ? `Connected (${protoTag} · ${count} ${count === 1 ? 'account' : 'accounts'}${activeLabel ? ` · Active: ${activeLabel}` : ''}) — ${parsed.primaryModel}.`
+              : `Reached backend (${protoTag}), but CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN are not configured on that server.`,
+          });
+        })
+        .catch(() => {
+          // Ignore silent background probe errors on modal open; manual Test shows explicit message
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
   }, [
     open,
     initialTab,
@@ -199,25 +236,25 @@ export function SettingsModal({
     try {
       const target = resolveApiUrl('/api/backend/status', check.normalizedUrl);
       const res = await fetch(target);
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        cloudflareConfigured?: boolean;
-        primaryModel?: string;
-        fallbackModel?: string;
-        service?: string;
-      };
-      if (!res.ok || !data.ok) {
+      const json = await res.json().catch(() => null);
+      const parsed = parseBackendStatusPayload(json);
+      if (!res.ok || !parsed.ok) {
         setBackendStatus({
           ok: false,
           message: `Backend returned HTTP ${res.status}. Make sure the backend server is running and reachable.`,
         });
         return;
       }
+      const count = parsed.cloudflarePool?.configuredCount ?? (parsed.cloudflareConfigured ? 1 : 0);
+      const activeLabel = parsed.cloudflarePool?.activeLabel;
+      const protoTag = parsed.legacyBackend ? 'Legacy compatible' : `API v${parsed.protocolVersion}`;
       setBackendStatus({
-        ok: Boolean(data.cloudflareConfigured),
-        message: data.cloudflareConfigured
-          ? `Connected to HandsMobile AI Backend — Cloudflare Workers AI ready (${data.primaryModel || '@cf/zai-org/glm-4.7-flash'}).`
-          : 'Reached backend server, but CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN are not configured on that server.',
+        ok: parsed.cloudflareConfigured,
+        parsed,
+        pool: parsed.cloudflarePool,
+        message: parsed.cloudflareConfigured
+          ? `Connected (${protoTag} · ${count} ${count === 1 ? 'account' : 'accounts'}${activeLabel ? ` · Active: ${activeLabel}` : ''}) — ${parsed.primaryModel}.`
+          : `Reached backend (${protoTag}), but CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN are not configured on that server.`,
       });
     } catch {
       setBackendStatus({
@@ -812,7 +849,11 @@ export function SettingsModal({
                         setBackendUrlInput(e.target.value);
                         setBackendStatus(null);
                       }}
-                      placeholder="https://your-published-app.run.app"
+                      placeholder={
+                        isNativeCapacitorEnvironment()
+                          ? DEFAULT_HOSTED_BACKEND_URLS[0]
+                          : 'https://handsmobile.ai.studio'
+                      }
                       className="flex-1 min-w-0 h-10 px-3 text-sm font-mono bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] focus-visible:bg-white"
                     />
                     <button
@@ -823,12 +864,33 @@ export function SettingsModal({
                     >
                       {testingBackend ? 'Testing...' : 'Test'}
                     </button>
+                    {backendUrlInput.trim() &&
+                      backendUrlInput.trim() !== DEFAULT_HOSTED_BACKEND_URLS[0] && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextDefault = isNativeCapacitorEnvironment()
+                              ? DEFAULT_HOSTED_BACKEND_URLS[0]
+                              : '';
+                            setBackendUrlInput(nextDefault);
+                            setBackendStatus(null);
+                            void handleTestBackend(nextDefault);
+                          }}
+                          className="h-10 px-2.5 text-xs font-medium text-[#475569] hover:text-[#0F172A] bg-white hover:bg-[#F6F7F9] border border-[#CBD2DC] rounded-lg cursor-pointer shrink-0"
+                        >
+                          Default
+                        </button>
+                      )}
                   </div>
                   <p className="mt-1 text-[11px] text-[#64748B]">
-                    Deploy this backend with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set, then paste its HTTPS URL here inside the Android APK so keys stay server-side.
+                    Backend updates (AI models, failover keys, prompts, search) apply live without rebuilding the APK, and new APK builds work independently without redeploying the website.
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#64748B]">
+                    Keep keys strictly in server Secrets: set <code className="font-mono text-[#0F172A]">CLOUDFLARE_ACCOUNT_ID</code> &amp; <code className="font-mono text-[#0F172A]">CLOUDFLARE_API_TOKEN</code> for Account 1, and add <code className="font-mono text-[#0F172A]">CLOUDFLARE_ACCOUNT_ID_2</code> &amp; <code className="font-mono text-[#0F172A]">CLOUDFLARE_API_TOKEN_2</code> to auto-switch when Account 1 quota finishes.
                   </p>
                   {backendStatus && (
                     <div
+                      data-testid="backend-connection-status"
                       className={`mt-2 flex items-start gap-2 p-2.5 rounded-lg border text-xs ${
                         backendStatus.ok
                           ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
@@ -841,6 +903,82 @@ export function SettingsModal({
                         <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                       )}
                       <span>{backendStatus.message}</span>
+                    </div>
+                  )}
+                  {backendStatus?.pool && (
+                    <div
+                      data-testid="cloudflare-pool-card"
+                      className="mt-2.5 rounded-xl border border-[#E2E6EC] bg-[#F8FAFC] p-3 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-xs font-semibold text-[#0F172A]">
+                          Cloudflare Workers AI Accounts
+                        </span>
+                        <span
+                          className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
+                            backendStatus.pool.failoverReady
+                              ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
+                              : 'bg-white border-[#CBD2DC] text-[#475569]'
+                          }`}
+                        >
+                          {backendStatus.pool.failoverReady
+                            ? `${backendStatus.pool.configuredCount} accounts · Auto-failover on`
+                            : `${backendStatus.pool.configuredCount} configured · Add backup in Secrets`}
+                        </span>
+                      </div>
+
+                      {backendStatus.pool.accounts.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {backendStatus.pool.accounts.map((acc) => {
+                            const cooldownMins = Math.max(1, Math.ceil(acc.cooldownRemainingSec / 60));
+                            const badgeText =
+                              acc.status === 'cooldown'
+                                ? `Cooldown (${cooldownMins}m)`
+                                : acc.status === 'incomplete'
+                                  ? 'Incomplete'
+                                  : acc.status === 'invalid'
+                                    ? 'Invalid ID'
+                                    : acc.active
+                                      ? 'Active'
+                                      : 'Standby';
+                            const badgeStyle =
+                              acc.status === 'cooldown' || acc.status === 'incomplete' || acc.status === 'invalid'
+                                ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#B45309]'
+                                : acc.active
+                                  ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
+                                  : 'bg-white border-[#CBD2DC] text-[#475569]';
+                            return (
+                              <div
+                                key={`${acc.slot}-${acc.label}`}
+                                className="flex items-center justify-between gap-2 rounded-lg bg-white border border-[#E2E6EC] px-2.5 py-1.5 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-medium text-[#0F172A]">{acc.label}</span>
+                                    <span className="font-mono text-[11px] text-[#64748B]">{acc.accountHint}</span>
+                                  </div>
+                                  {acc.note && (
+                                    <p className="text-[11px] text-[#B45309] truncate mt-0.5">{acc.note}</p>
+                                  )}
+                                </div>
+                                <span className={`shrink-0 text-[11px] font-medium px-2 py-0.5 rounded-md border ${badgeStyle}`}>
+                                  {badgeText}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[#64748B]">
+                          No Cloudflare accounts configured yet on this server.
+                        </p>
+                      )}
+
+                      {!backendStatus.pool.failoverReady && (
+                        <p className="text-[11px] text-[#475569] leading-relaxed">
+                          To add Account 2 without removing Account 1, set <code className="font-mono text-[#0F172A]">CLOUDFLARE_ACCOUNT_ID_2</code> and <code className="font-mono text-[#0F172A]">CLOUDFLARE_API_TOKEN_2</code> in Server Secrets and redeploy.
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
