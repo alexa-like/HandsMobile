@@ -9,7 +9,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.aistudio.handsmobile.kxrqvn"
+        applicationId = "com.handsmobile.alexstudiohq"
         minSdk = 24
         targetSdk = 36
         versionCode = 1
